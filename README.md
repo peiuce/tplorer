@@ -1,5 +1,7 @@
 # tplorer
 
+**English** | [한국어](README.ko.md)
+
 An ultra-fast, native Windows file explorer inspired by **XYplorer** and **OneCommander**, written in **Rust + Win32 + Direct2D/DirectWrite**.
 
 Single ~2.7 MB portable native executable with zero Electron/WebView2 overhead, hardware-accelerated UI, and a built-in Everything-style instant search indexer.
