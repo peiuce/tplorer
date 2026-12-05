@@ -1891,8 +1891,8 @@ impl Renderer {
                     &target,
                     &brush,
                     &self.font_bold,
-                    "Settings (F9)",
-                    RectF::new(modal.x + 16.0, modal.y + 10.0, 220.0, 28.0),
+                    &format!("Settings (F9)  —  v{} ({})", env!("CARGO_PKG_VERSION"), env!("TPLORER_GIT_HASH")),
+                    RectF::new(modal.x + 16.0, modal.y + 10.0, 290.0, 28.0),
                     th.text_primary,
                 );
                 draw_text(
@@ -1900,7 +1900,7 @@ impl Renderer {
                     &brush,
                     &self.font_right,
                     "Click any row to toggle  |  Esc to close",
-                    RectF::new(modal.x + 220.0, modal.y + 10.0, modal.w - 236.0, 28.0),
+                    RectF::new(modal.x + 306.0, modal.y + 10.0, modal.w - 322.0, 28.0),
                     th.text_muted,
                 );
                 draw_hline(&target, &brush, modal.x + 12.0, modal.x + modal.w - 12.0, modal.y + 40.0, th.border);

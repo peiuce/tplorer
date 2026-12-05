@@ -729,11 +729,15 @@ pub fn run_app() -> windows::core::Result<()> {
         RegisterClassW(&wc);
     }
 
+    let title_wide = crate::fs::scanner::to_wide_null(&format!(
+        "tplorer v{} — Fast Native Explorer",
+        env!("CARGO_PKG_VERSION")
+    ));
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!("tplorer — Fast Native Explorer"),
+            windows::core::PCWSTR(title_wide.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
