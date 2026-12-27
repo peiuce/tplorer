@@ -126,10 +126,19 @@ pub fn normalize_dir_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Normalizes a folder path into a consistent lowercase lookup key for per-folder view/sort memory.
+fn folder_view_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().to_lowercase();
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    s
+}
+
 impl TabState {
     pub fn new(id: u64, path: PathBuf, cfg: &AppConfig) -> Self {
         let path = normalize_dir_path(path);
-        let key = path.to_string_lossy().to_lowercase();
+        let key = folder_view_key(&path);
         let (view_mode, sort_col, sort_dir) = if let Some(fvs) = cfg.folder_views.get(&key) {
             (fvs.view_mode, fvs.sort_col, fvs.sort_dir)
         } else {
@@ -650,11 +659,16 @@ impl AppState {
         tab.folder_sizes.clear();
         tab.max_folder_size = 0;
         if !is_comp {
-            let key = dest.to_string_lossy().to_lowercase();
+            let key = folder_view_key(&dest);
             if let Some(fvs) = cfg_clone.folder_views.get(&key) {
                 tab.view_mode = fvs.view_mode;
                 tab.sort_col = fvs.sort_col;
                 tab.sort_dir = fvs.sort_dir;
+            } else {
+                // Reset back to default view/sort (Name Asc) for folders without custom settings!
+                tab.view_mode = cfg_clone.default_view_mode;
+                tab.sort_col = cfg_clone.default_sort_col;
+                tab.sort_dir = cfg_clone.default_sort_dir;
             }
         }
         self.refresh_pane(pane_idx);
@@ -1612,7 +1626,11 @@ impl AppState {
             tab.sort_dir = tab.sort_dir.toggle();
         } else {
             tab.sort_col = col;
-            tab.sort_dir = SortDirection::Asc;
+            // Newest-first by default when clicking Modified (e.g. Downloads), Asc for Name/Ext
+            tab.sort_dir = match col {
+                SortColumn::Modified | SortColumn::Created | SortColumn::Size => SortDirection::Desc,
+                _ => SortDirection::Asc,
+            };
         }
         tab.rebuild_visible(&cfg);
         self.save_current_fvs(pane_idx);
@@ -1620,18 +1638,26 @@ impl AppState {
 
     fn save_current_fvs(&mut self, pane_idx: usize) {
         let tab = self.panes[pane_idx].active();
-        if tab.is_search_tab || tab.is_paper_view {
+        if tab.is_search_tab || tab.is_paper_view || tab.is_computer_view {
             return;
         }
-        let key = tab.path.to_string_lossy().to_lowercase();
-        self.config.folder_views.insert(
-            key,
-            FolderViewSetting {
-                view_mode: tab.view_mode,
-                sort_col: tab.sort_col,
-                sort_dir: tab.sort_dir,
-            },
-        );
+        let key = folder_view_key(&tab.path);
+        let is_default = tab.view_mode == self.config.default_view_mode
+            && tab.sort_col == self.config.default_sort_col
+            && tab.sort_dir == self.config.default_sort_dir;
+        if is_default {
+            self.config.folder_views.remove(&key);
+        } else {
+            self.config.folder_views.insert(
+                key,
+                FolderViewSetting {
+                    view_mode: tab.view_mode,
+                    sort_col: tab.sort_col,
+                    sort_dir: tab.sort_dir,
+                },
+            );
+        }
+        self.config.save(&self.data_dir);
     }
 
     pub fn create_new_folder(&mut self) {

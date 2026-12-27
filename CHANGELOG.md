@@ -5,6 +5,13 @@ All notable changes to **tplorer** will be documented in this file.
 The format is based on [Semantic Versioning](https://semver.org/).
 To bump the version, update `version` in `Cargo.toml` — the window titlebar, Settings header, and build metadata automatically stay in sync.
 
+## [0.2.1] - 2026-12-28
+
+### Fixed & Improved
+- **Per-Folder Sort Memory & Auto-Reset**: Custom sort/view settings (e.g., `Modified` in `Downloads`) now stay scoped strictly to that folder and automatically reset to the default (`Name` ascending) when navigating to folders without custom overrides.
+- **Mixed Folder + File Modified Sort**: Sorting by `Modified` now always merges folders and files purely by modification timestamp regardless of the `Always sort folders first` setting.
+- **Smarter First-Click Sort Direction**: Clicking `Modified`, `Created`, or `Size` now defaults to descending (newest / largest first) on the first click, and persists folder view overrides immediately.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

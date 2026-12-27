@@ -151,7 +151,8 @@ pub fn apply_filter_and_sort(
         let a = &entries[ia];
         let b = &entries[ib];
 
-        if folders_first {
+        // When sorting by Modified, always mix folders and files purely by Modified timestamp
+        if folders_first && sort_col != SortColumn::Modified {
             match (a.is_dir(), b.is_dir()) {
                 (true, false) => return Ordering::Less,
                 (false, true) => return Ordering::Greater,
@@ -208,5 +209,40 @@ mod tests {
         assert_eq!(natural_cmp("img2.png", "img10.png"), Ordering::Less);
         assert_eq!(natural_cmp("File_01", "file_1"), Ordering::Greater);
         assert_eq!(natural_cmp("abc", "ABC"), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_modified_mixes_folders_and_files() {
+        use crate::fs::entry::ATTR_DIRECTORY;
+        let entries = vec![
+            FileEntry::new("old_dir".into(), 0, 100, 100, ATTR_DIRECTORY, None),
+            FileEntry::new("newest_file.txt".into(), 10, 300, 300, 0, None),
+            FileEntry::new("mid_dir".into(), 0, 200, 200, ATTR_DIRECTORY, None),
+        ];
+        // Even with folders_first = true, Modified sort mixes folders & files strictly by modified time
+        let sorted = apply_filter_and_sort(
+            &entries,
+            true,
+            true,
+            "",
+            SortColumn::Modified,
+            SortDirection::Desc,
+            true,
+        );
+        let names: Vec<&str> = sorted.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(names, vec!["newest_file.txt", "mid_dir", "old_dir"]);
+
+        // Name sort still honors folders_first = true
+        let by_name = apply_filter_and_sort(
+            &entries,
+            true,
+            true,
+            "",
+            SortColumn::Name,
+            SortDirection::Asc,
+            true,
+        );
+        let name_order: Vec<&str> = by_name.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(name_order, vec!["mid_dir", "old_dir", "newest_file.txt"]);
     }
 }
