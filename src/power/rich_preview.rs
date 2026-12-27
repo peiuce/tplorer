@@ -166,7 +166,8 @@ pub fn parse_html(input: &str) -> Vec<StyledBlock> {
 }
 
 fn strip_tag_block(input: &str, tag: &str) -> String {
-    let lower = input.to_lowercase();
+    // Use to_ascii_lowercase() so UTF-8 byte offsets stay 1:1 identical with `input`!
+    let lower = input.to_ascii_lowercase();
     let open = format!("<{}", tag);
     let close = format!("</{}>", tag);
     let mut out = String::with_capacity(input.len());

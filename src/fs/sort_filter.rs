@@ -123,7 +123,6 @@ pub fn apply_filter_and_sort(
     entries: &[FileEntry],
     show_hidden: bool,
     show_system: bool,
-    ghost_filter: &crate::power::GhostFilter,
     live_filter: &str,
     sort_col: SortColumn,
     sort_dir: SortDirection,
@@ -139,9 +138,6 @@ pub fn apply_filter_and_sort(
                 return None;
             }
             if !show_system && e.is_system() {
-                return None;
-            }
-            if ghost_filter.should_hide(e) {
                 return None;
             }
             if !matcher.matches(e) {

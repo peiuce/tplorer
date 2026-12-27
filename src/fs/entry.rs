@@ -5,12 +5,9 @@ use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
-pub const ATTR_READONLY: u32 = 0x0000_0001;
 pub const ATTR_HIDDEN: u32 = 0x0000_0002;
 pub const ATTR_SYSTEM: u32 = 0x0000_0004;
 pub const ATTR_DIRECTORY: u32 = 0x0000_0010;
-pub const ATTR_ARCHIVE: u32 = 0x0000_0020;
-pub const ATTR_REPARSE: u32 = 0x0000_0400;
 
 /// Compact representation of a directory entry optimized for cache locality & low RAM.
 #[derive(Debug, Clone)]
@@ -74,11 +71,6 @@ impl FileEntry {
     }
 
     #[inline]
-    pub fn is_readonly(&self) -> bool {
-        (self.attributes & ATTR_READONLY) != 0
-    }
-
-    #[inline]
     pub fn extension(&self) -> &str {
         if self.ext_start < self.name.len() {
             &self.name[self.ext_start..]
@@ -137,10 +129,14 @@ pub fn current_filetime_u64() -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-/// Formats file age from `created` (or fallback `modified`) FILETIME in OneCommander style:
-/// `y` (year), `m` (month), `d` (days), `h` (hours), `'` (minutes) + matching pastel badge color.
-pub fn format_age_badge(created_ft: u64, modified_ft: u64, now_ft: u64) -> Option<(String, ColorRgba)> {
-    let ref_ft = if created_ft != 0 { created_ft } else { modified_ft };
+/// Formats file age as a soft Fluent 2 translucent pill badge (`(label, pill_bg, pill_fg)`).
+pub fn format_age_badge(
+    created_ft: u64,
+    modified_ft: u64,
+    now_ft: u64,
+    is_dark: bool,
+) -> Option<(String, ColorRgba, ColorRgba)> {
+    let ref_ft = if modified_ft != 0 { modified_ft } else { created_ft };
     if ref_ft == 0 {
         return None;
     }
@@ -150,36 +146,55 @@ pub fn format_age_badge(created_ft: u64, modified_ft: u64, now_ft: u64) -> Optio
     let hours = mins / 60;
     let days = hours / 24;
 
-    if mins < 1 {
-        Some(("<1'".to_string(), ColorRgba::from_hex(0xE07474, 1.0)))
-    } else if mins < 60 {
-        // Minutes: warm coral/reddish-pink
-        Some((format!("{}'", mins), ColorRgba::from_hex(0xD87B7B, 1.0)))
+    let (label, dark_bg, dark_fg, light_bg, light_fg) = if mins < 60 {
+        let lbl = if mins < 1 { "<1m".to_string() } else { format!("{}m", mins) };
+        (
+            lbl,
+            ColorRgba::from_hex(0xFBBF24, 0.16),
+            ColorRgba::from_hex(0xFCD34D, 1.0),
+            ColorRgba::from_hex(0xD97706, 0.12),
+            ColorRgba::from_hex(0xB45309, 1.0),
+        )
     } else if hours < 24 {
-        // Hours: warm amber/tan (e.g. `2h 35'` or `19h`)
-        let rem_m = mins % 60;
-        let label = if hours < 6 && rem_m > 0 {
-            format!("{}h {}'", hours, rem_m)
-        } else {
-            format!("{}h", hours)
-        };
-        let color = if hours < 6 {
-            ColorRgba::from_hex(0xD9A982, 1.0)
-        } else {
-            ColorRgba::from_hex(0xDFC786, 1.0)
-        };
-        Some((label, color))
+        (
+            format!("{}h", hours),
+            ColorRgba::from_hex(0x34D399, 0.15),
+            ColorRgba::from_hex(0x6EE7B7, 1.0),
+            ColorRgba::from_hex(0x059669, 0.12),
+            ColorRgba::from_hex(0x047857, 1.0),
+        )
     } else if days < 30 {
-        // Days: soft pastel yellow
-        Some((format!("{}d", days), ColorRgba::from_hex(0xF1EB8B, 1.0)))
+        (
+            format!("{}d", days),
+            ColorRgba::from_hex(0x38BDF8, 0.15),
+            ColorRgba::from_hex(0x7DD3FC, 1.0),
+            ColorRgba::from_hex(0x0284C7, 0.12),
+            ColorRgba::from_hex(0x0369A1, 1.0),
+        )
     } else if days < 365 {
-        // Months: cool pastel blue
         let months = (days / 30).max(1);
-        Some((format!("{}m", months), ColorRgba::from_hex(0x8BB5F8, 1.0)))
+        (
+            format!("{}mo", months),
+            ColorRgba::from_hex(0xA78BFA, 0.15),
+            ColorRgba::from_hex(0xC4B5FD, 1.0),
+            ColorRgba::from_hex(0x7C3AED, 0.12),
+            ColorRgba::from_hex(0x6D28D9, 1.0),
+        )
     } else {
-        // Years: soft lavender/pale purple
         let years = (days / 365).max(1);
-        Some((format!("{}y", years), ColorRgba::from_hex(0xDDD4F6, 1.0)))
+        (
+            format!("{}y", years),
+            ColorRgba::from_hex(0x94A3B8, 0.14),
+            ColorRgba::from_hex(0x94A3B8, 1.0),
+            ColorRgba::from_hex(0x64748B, 0.12),
+            ColorRgba::from_hex(0x475569, 1.0),
+        )
+    };
+
+    if is_dark {
+        Some((label, dark_bg, dark_fg))
+    } else {
+        Some((label, light_bg, light_fg))
     }
 }
 

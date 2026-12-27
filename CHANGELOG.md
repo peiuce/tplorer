@@ -5,6 +5,28 @@ All notable changes to **tplorer** will be documented in this file.
 The format is based on [Semantic Versioning](https://semver.org/).
 To bump the version, update `version` in `Cargo.toml` — the window titlebar, Settings header, and build metadata automatically stay in sync.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Fluent 2 Modern Compact UI (28px)**: 2-row slim header (unified Nav + Breadcrumb + Filter/Find + grouped action bar), native Windows 11 `Segoe UI Variable` & `Segoe Fluent Icons` vector glyphs, clean single-canvas rounded selection, soft translucent pill Age badges, connected rounded tabs with `×` close buttons, and Raycast-style soft-shadow modals.
+- **My Computer (`내 PC`) Drive Overview**: Fixed top-most sidebar entry displaying all local & network drives with `Name`, `Type`, `Total Size`, `Used Space` (inline usage bar), `Free Space`, `Full %`, `Per Cluster`, `Vol Serial`, and `File System` — collected asynchronously with 2.5s network timeout defense.
+- **Hybrid Non-Modal Floating Progress Card**: Quiet inline status bar for sub-second tasks; auto-expanding bottom-right progress card for >=1s operations with destination, live queue count, progress bar, speed, ETA, Pause/Resume, and instant Cancel.
+- **`zoxide`-Style Instant Folder Jump (`Ctrl+J`)**: Real-time fuzzy jump across favorites, recent folders, and the built-in `InstantIndex`.
+- **Dual-Pane Folder Compare (`F8` / `Compare`)**: Highlights unique, newer, or size-changed files on both panes.
+- **Smart Clipboard Paste (`Ctrl+V`)**: Saves clipboard screenshots (`CF_BITMAP`) as `clipboard_YYYYMMDD_HHMMSS.png` (via WIC) or text (`CF_UNICODETEXT`) as `.txt` when no files are copied.
+- **Standard Navigation Shortcuts & Tab Menu**: `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Alt+Left` / `Alt+Right` / `Alt+Up`, plus Tab right-click menu (`Duplicate`, `Lock/Unlock`, `Close Other Tabs`, `Close Tab`).
+- **Search Tab Enhancements**: Inline parent directory paths and right-click `Open Containing Folder` (opens in new tab and auto-selects the file).
+
+### Improved & Fixed
+- **Zero-Hang Network File Operations**: Moved Recycle Bin deletion (`Delete`) to the background worker, added Win32 `CancelSynchronousIo` kernel-level I/O abort, 3s pre-flight network reachability probe, 2s time-budgeted pre-scan, adaptive 256 KB SMB / 2 MB local buffers, and 100ms progress throttling.
+- **Zero-Hang Async Icon & Preview Pipeline**: Moved per-file `.exe`/`.lnk`/`.ico` shell icon extraction to a dedicated background MTA worker (eliminating OneDrive/Desktop COM STA re-entrancy crashes), added 400ms network preview timeout, and fixed `DirWatcher` handle cleanup & debouncing.
+- **Windows Text Preview Encoding**: Auto-decodes UTF-16 LE/BE (with/without BOM), UTF-8 (including 4KB edge truncation), and Windows CP949/ANSI so `.inf` / `.ini` / `.txt` files preview cleanly.
+- **Clean Instant Window Exit**: Fixed `WM_CLOSE` COM/Direct2D teardown deadlock so closing the window is instant and never hangs.
+- **Instant Search & DPI Fixes**: Fixed drive-prefixed wildcard queries (`d:*.pdf`), lazy-loading on restored tabs, Direct2D 1:1 DPI scaling, and eliminated all compiler warnings.
+
+### Removed
+- Trimmed redundant legacy modules (`HoverBox`, `Catalog` tab, `MiniTree` tab, `Tabsets`, `GhostFilter`, `VisualFilterPreset`, `Shred`/`Split`/`Join`, and `.xys` external script parser) for a leaner, faster codebase.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

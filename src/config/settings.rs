@@ -186,8 +186,6 @@ pub struct AppConfig {
     pub pane_layout: PaneLayoutMode,
     pub show_tree: bool,
     pub show_preview: bool,
-    #[serde(default)]
-    pub show_catalog_tab: bool,
     #[serde(default = "default_terminal_shell")]
     pub terminal_shell: TerminalShell,
     pub show_hidden: bool,
@@ -237,7 +235,6 @@ impl Default for AppConfig {
             pane_layout: PaneLayoutMode::Single,
             show_tree: true,
             show_preview: true,
-            show_catalog_tab: false,
             terminal_shell: TerminalShell::PowerShell,
             show_hidden: false,
             show_system: false,

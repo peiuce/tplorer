@@ -23,6 +23,7 @@ pub struct SearchQuery {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct SearchResultItem {
     pub pane_idx: usize,
     pub tab_id: u64,
@@ -127,10 +128,6 @@ impl SearchWorker {
         let g = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.tx.send((g, query));
         g
-    }
-
-    pub fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
 

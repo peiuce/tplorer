@@ -3,14 +3,14 @@ use crate::config::{
     ViewMode,
 };
 use crate::fs::{
-    ConflictChoice, ConflictReply, ConflictRequest, CopyJobProgress, DirWatcher, FileEntry,
-    FileOpCommand, FileOpEngine, InstantIndex, OpKind, ScannerWorker, SearchQuery, SearchWorker,
-    UndoRecord, UndoStack, apply_filter_and_sort, is_network_or_unc_path, list_drives_categorized,
-    list_subfolders_fast,
+    ConflictChoice, ConflictReply, ConflictRequest, CopyJobProgress, DirWatcher, DriveInfo,
+    FileEntry, FileOpCommand, FileOpEngine, InstantIndex, MY_COMPUTER_URI, OpKind, ScannerWorker,
+    SearchQuery, SearchWorker, UndoRecord, UndoStack, apply_filter_and_sort,
+    is_network_or_unc_path, list_drives_categorized, list_subfolders_fast,
 };
 use crate::power::{
-    CatalogStore, ColorFilterEngine, GhostFilter, LabelColor, MiniTree, PaperFolder, TabsetStore,
-    TagStore, VisualFilterPreset, compute_md5_file, compute_sha256_file,
+    ColorFilterEngine, LabelColor, MiniTree, PaperFolder, TagStore, compute_md5_file,
+    compute_sha256_file,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,13 +28,12 @@ pub enum InputFocus {
     AddNetworkPath,
     ConflictModal,
     BatchRenameModal,
+    QuickJumpModal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftPanelMode {
     Tree,
-    MiniTree,
-    Catalog,
     Paper,
 }
 
@@ -59,8 +58,8 @@ pub enum UiTarget {
     LeftTreeToggle(String),
     QuickAccessAdd,
     NetworkAdd,
-    CatalogAddTool,
     PaneTab(usize, usize),
+    PaneTabClose(usize, usize),
     PaneNewTab(usize),
     ColHeader(usize, usize),
     ColResize(usize, usize),
@@ -76,6 +75,10 @@ pub enum UiTarget {
     ConflictBtn(&'static str),
     BatchRenameField(usize),
     BatchRenameBtn(&'static str),
+    QuickJumpRow(usize),
+    StatusPauseOp,
+    StatusCancelOp,
+    ProgressCardToggle,
 }
 
 #[derive(Debug, Clone)]
@@ -89,8 +92,10 @@ pub struct TabState {
     pub is_branch_view: bool,
     pub is_paper_view: bool,
     pub is_archive_view: bool,
+    pub is_computer_view: bool,
     pub search_query: String,
     pub entries: Vec<FileEntry>,
+    pub computer_drives: Vec<DriveInfo>,
     pub visible_indices: Vec<usize>,
     pub selected: HashSet<usize>,
     pub cursor: usize,
@@ -108,6 +113,7 @@ pub struct TabState {
     pub max_folder_size: u64,
     pub loading: bool,
     pub error: Option<String>,
+    pub pending_select_name: Option<String>,
 }
 
 /// Normalizes bare Windows drive paths like `D:` to `D:\` so `.join("books")` never becomes `D:books`.
@@ -129,6 +135,7 @@ impl TabState {
         } else {
             (cfg.default_view_mode, cfg.default_sort_col, cfg.default_sort_dir)
         };
+        let is_computer_view = path == Path::new(MY_COMPUTER_URI);
         Self {
             id,
             path,
@@ -139,8 +146,10 @@ impl TabState {
             is_branch_view: false,
             is_paper_view: false,
             is_archive_view: false,
+            is_computer_view,
             search_query: String::new(),
             entries: Vec::new(),
+            computer_drives: Vec::new(),
             visible_indices: Vec::new(),
             selected: HashSet::new(),
             cursor: 0,
@@ -158,12 +167,16 @@ impl TabState {
             max_folder_size: 0,
             loading: true,
             error: None,
+            pending_select_name: None,
         }
     }
 
     pub fn title(&self) -> String {
         if let Some(ref lbl) = self.custom_label {
             return lbl.clone();
+        }
+        if self.is_computer_view {
+            return "My Computer".to_string();
         }
         if self.is_paper_view {
             return "Paper Folder".to_string();
@@ -193,12 +206,31 @@ impl TabState {
         }
     }
 
-    pub fn rebuild_visible(&mut self, cfg: &AppConfig, ghost: &GhostFilter) {
+    pub fn rebuild_visible(&mut self, cfg: &AppConfig) {
+        if self.is_computer_view {
+            let f = self.live_filter.trim().to_lowercase();
+            self.visible_indices = self
+                .computer_drives
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    f.is_empty()
+                        || d.display_name.to_lowercase().contains(&f)
+                        || d.drive_type.to_lowercase().contains(&f)
+                        || d.file_system.to_lowercase().contains(&f)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.selected.clear();
+            if self.cursor >= self.visible_indices.len() {
+                self.cursor = self.visible_indices.len().saturating_sub(1);
+            }
+            return;
+        }
         self.visible_indices = apply_filter_and_sort(
             &self.entries,
             cfg.show_hidden,
             cfg.show_system,
-            ghost,
             &self.live_filter,
             self.sort_col,
             self.sort_dir,
@@ -219,6 +251,16 @@ impl TabState {
         let mut out = Vec::new();
         let mut idxs: Vec<usize> = self.selected.iter().copied().collect();
         idxs.sort_unstable();
+        if self.is_computer_view {
+            for vis_idx in idxs {
+                if let Some(&raw_idx) = self.visible_indices.get(vis_idx) {
+                    if let Some(d) = self.computer_drives.get(raw_idx) {
+                        out.push(d.root_path.clone());
+                    }
+                }
+            }
+            return out;
+        }
         for vis_idx in idxs {
             if let Some(e) = self.entry_at_visible(vis_idx) {
                 out.push(e.full_path(&self.path));
@@ -366,26 +408,25 @@ pub struct AppState {
     pub hover_target: Option<UiTarget>,
     pub pressed_target: Option<UiTarget>,
     pub mouse_pos: (f32, f32),
-    pub hover_box_enabled: bool,
     pub quick_peek: bool,
     pub quick_peek_scroll: f32,
     pub resizing_col: Option<(usize, f32, f32)>,
     pub resizing_panel: Option<(PanelResizeKind, f32, f32)>,
     pub marquee: Option<(usize, f32, f32, f32, f32)>,
     pub drag: Option<DragState>,
-    // Stage 2 power-user stores
+    // Power-user stores
     pub tags: TagStore,
-    pub ghost_filter: GhostFilter,
     pub color_filter: ColorFilterEngine,
-    pub visual_preset: VisualFilterPreset,
     pub mini_tree: MiniTree,
-    pub catalog: CatalogStore,
-    pub tabsets: TabsetStore,
     pub paper_folder: PaperFolder,
+    pub quick_jump_cursor: usize,
+    pub quick_jump_results: Vec<PathBuf>,
     // Runtime state
     pub status_toast: Option<String>,
     pub clipboard: Option<InternalClipboard>,
     pub copy_progress: Option<CopyJobProgress>,
+    pub progress_card_collapsed: bool,
+    pub progress_card_force_open: bool,
     pub undo: UndoStack,
     pub preview: PreviewData,
     pub scanner: ScannerWorker,
@@ -413,8 +454,6 @@ impl AppState {
         let (drives, net_drives) = list_drives_categorized();
         let tags = TagStore::load(&data_dir);
         let mut mini_tree = MiniTree::load(&data_dir);
-        let catalog = CatalogStore::load(&data_dir);
-        let tabsets = TabsetStore::load(&data_dir);
         let paper_folder = PaperFolder::load(&data_dir, "default");
 
         let mut next_id = 1u64;
@@ -423,7 +462,11 @@ impl AppState {
                 let mut out = Vec::new();
                 for st in saved {
                     let p = PathBuf::from(&st.path);
-                    let path = if p.exists() { p } else { PathBuf::from("C:\\") };
+                    let path = if st.path == MY_COMPUTER_URI || p.exists() {
+                        p
+                    } else {
+                        PathBuf::from("C:\\")
+                    };
                     let mut tab = TabState::new(*next_id, path, &config);
                     *next_id += 1;
                     tab.custom_label = st.label.clone();
@@ -485,7 +528,6 @@ impl AppState {
             hover_target: None,
             pressed_target: None,
             mouse_pos: (0.0, 0.0),
-            hover_box_enabled: false,
             quick_peek: false,
             quick_peek_scroll: 0.0,
             resizing_col: None,
@@ -493,16 +535,16 @@ impl AppState {
             marquee: None,
             drag: None,
             tags,
-            ghost_filter: GhostFilter::default(),
             color_filter: ColorFilterEngine::default(),
-            visual_preset: VisualFilterPreset::All,
             mini_tree,
-            catalog,
-            tabsets,
             paper_folder,
+            quick_jump_cursor: 0,
+            quick_jump_results: Vec::new(),
             status_toast: None,
             clipboard: None,
             copy_progress: None,
+            progress_card_collapsed: false,
+            progress_card_force_open: false,
             undo: UndoStack::new(),
             preview: PreviewData::default(),
             scanner,
@@ -527,6 +569,29 @@ impl AppState {
         &self.panes[self.active_pane]
     }
 
+    pub fn should_show_progress_card(&self) -> bool {
+        let Some(ref prog) = self.copy_progress else {
+            return false;
+        };
+        if self.progress_card_collapsed {
+            return false;
+        }
+        self.progress_card_force_open || prog.elapsed_ms >= 1000
+    }
+
+    pub fn toggle_progress_card(&mut self) {
+        if self.copy_progress.is_none() {
+            return;
+        }
+        if self.should_show_progress_card() {
+            self.progress_card_collapsed = true;
+            self.progress_card_force_open = false;
+        } else {
+            self.progress_card_collapsed = false;
+            self.progress_card_force_open = true;
+        }
+    }
+
     pub fn active_pane_mut(&mut self) -> &mut PaneState {
         &mut self.panes[self.active_pane]
     }
@@ -538,19 +603,29 @@ impl AppState {
         }
         let tab_id = tab.id;
         let path = tab.path.clone();
+        let is_comp = tab.is_computer_view;
         self.panes[pane_idx].active_mut().loading = true;
-        self.panes[pane_idx].watcher.watch(pane_idx, &path, self.hwnd_raw);
+        if !is_comp {
+            self.panes[pane_idx].watcher.watch(pane_idx, &path, self.hwnd_raw);
+        }
         self.scanner.request_scan(pane_idx, tab_id, path);
     }
 
     pub fn navigate_to(&mut self, pane_idx: usize, dest: PathBuf, push_history: bool) {
-        let dest = normalize_dir_path(dest);
+        let is_comp = dest == Path::new(MY_COMPUTER_URI);
+        let dest = if is_comp {
+            dest
+        } else {
+            normalize_dir_path(dest)
+        };
         // For offline network/UNC paths, skip synchronous `exists()` on the UI thread so the UI never freezes!
-        if !is_network_or_unc_path(&dest) && (!dest.exists() || !dest.is_dir()) {
+        if !is_comp && !is_network_or_unc_path(&dest) && (!dest.exists() || !dest.is_dir()) {
             self.status_toast = Some(format!("Path not found: {}", dest.display()));
             return;
         }
-        self.mini_tree.record_visit(&dest);
+        if !is_comp {
+            self.mini_tree.record_visit(&dest);
+        }
         let cfg_clone = self.config.clone();
         let tab = self.panes[pane_idx].active_mut();
         if tab.locked && tab.path != dest {
@@ -566,6 +641,7 @@ impl AppState {
         tab.is_branch_view = false;
         tab.is_paper_view = false;
         tab.is_archive_view = false;
+        tab.is_computer_view = is_comp;
         tab.path = dest.clone();
         tab.scroll_y = 0.0;
         tab.cursor = 0;
@@ -573,11 +649,13 @@ impl AppState {
         tab.live_filter.clear();
         tab.folder_sizes.clear();
         tab.max_folder_size = 0;
-        let key = dest.to_string_lossy().to_lowercase();
-        if let Some(fvs) = cfg_clone.folder_views.get(&key) {
-            tab.view_mode = fvs.view_mode;
-            tab.sort_col = fvs.sort_col;
-            tab.sort_dir = fvs.sort_dir;
+        if !is_comp {
+            let key = dest.to_string_lossy().to_lowercase();
+            if let Some(fvs) = cfg_clone.folder_views.get(&key) {
+                tab.view_mode = fvs.view_mode;
+                tab.sort_col = fvs.sort_col;
+                tab.sort_dir = fvs.sort_dir;
+            }
         }
         self.refresh_pane(pane_idx);
     }
@@ -614,7 +692,6 @@ impl AppState {
             Ok(entries) => {
                 let count = entries.len();
                 let cfg = self.config.clone();
-                let ghost = self.ghost_filter.clone();
                 let tab = self.panes[pane_idx].active_mut();
                 let prev = tab.path.clone();
                 tab.history_back.push(prev);
@@ -629,7 +706,7 @@ impl AppState {
                 tab.cursor = 0;
                 tab.loading = false;
                 tab.error = None;
-                tab.rebuild_visible(&cfg, &ghost);
+                tab.rebuild_visible(&cfg);
                 self.status_toast = Some(format!("Opened ZIP archive ({} entries)", count));
                 self.update_preview();
             }
@@ -640,9 +717,43 @@ impl AppState {
     }
 
     pub fn go_up(&mut self, pane_idx: usize) {
+        if self.panes[pane_idx].active().is_computer_view {
+            return;
+        }
         let parent = self.panes[pane_idx].active().path.parent().map(|p| p.to_path_buf());
         if let Some(p) = parent {
             self.navigate_to(pane_idx, p, true);
+        } else {
+            // At drive root (e.g. C:\) -> Go Up opens My Computer!
+            self.navigate_to(pane_idx, PathBuf::from(MY_COMPUTER_URI), true);
+        }
+    }
+
+    pub fn switch_tab(&mut self, pane_idx: usize, tab_idx: usize) {
+        let len = self.panes[pane_idx].tabs.len();
+        if len == 0 {
+            return;
+        }
+        let idx = tab_idx.min(len - 1);
+        self.active_pane = pane_idx;
+        self.panes[pane_idx].active_tab = idx;
+        let need_scan = {
+            let tab = &self.panes[pane_idx].tabs[idx];
+            tab.loading
+                && !tab.is_search_tab
+                && !tab.is_paper_view
+                && !tab.is_branch_view
+                && !tab.is_archive_view
+        };
+        if need_scan {
+            self.refresh_pane(pane_idx);
+        } else {
+            let tab = &self.panes[pane_idx].tabs[idx];
+            if !tab.is_search_tab && !tab.is_paper_view && !tab.is_archive_view {
+                let path = tab.path.clone();
+                self.panes[pane_idx].watcher.watch(pane_idx, &path, self.hwnd_raw);
+            }
+            self.update_preview();
         }
     }
 
@@ -688,6 +799,195 @@ impl AppState {
             self.status_toast = Some(format!("Reopened tab: {}", path.display()));
         } else {
             self.status_toast = Some("No recently closed tabs".into());
+        }
+    }
+
+    /// Cycle active tab forward (+1) or backward (-1) (`Ctrl+Tab` / `Ctrl+Shift+Tab`)
+    pub fn cycle_tab(&mut self, pane_idx: usize, delta: isize) {
+        let len = self.panes[pane_idx].tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.panes[pane_idx].active_tab as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.switch_tab(pane_idx, next);
+    }
+
+    pub fn duplicate_tab(&mut self, pane_idx: usize, tab_idx: usize) {
+        if let Some(t) = self.panes[pane_idx].tabs.get(tab_idx) {
+            if !t.is_search_tab && !t.is_paper_view {
+                let p = t.path.clone();
+                self.open_new_tab(pane_idx, p);
+            }
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, pane_idx: usize, keep_idx: usize) {
+        if keep_idx >= self.panes[pane_idx].tabs.len() {
+            return;
+        }
+        let mut idx = 0usize;
+        let mut kept_pos = 0usize;
+        self.panes[pane_idx].tabs.retain(|t| {
+            let keep = idx == keep_idx || t.locked || t.pinned;
+            if idx == keep_idx {
+                kept_pos = if keep { 1 } else { 0 };
+            }
+            idx += 1;
+            keep
+        });
+        let _ = kept_pos;
+        if self.panes[pane_idx].tabs.is_empty() {
+            self.open_new_tab(pane_idx, PathBuf::from("C:\\"));
+        } else {
+            self.panes[pane_idx].active_tab = self.panes[pane_idx]
+                .active_tab
+                .min(self.panes[pane_idx].tabs.len() - 1);
+            let at = self.panes[pane_idx].active_tab;
+            self.switch_tab(pane_idx, at);
+        }
+    }
+
+    pub fn toggle_tab_lock(&mut self, pane_idx: usize, tab_idx: usize) {
+        if let Some(t) = self.panes[pane_idx].tabs.get_mut(tab_idx) {
+            t.locked = !t.locked;
+            let locked = t.locked;
+            self.status_toast = Some(if locked { "Tab Locked".into() } else { "Tab Unlocked".into() });
+        }
+    }
+
+    /// Navigates to the containing folder of `target` (e.g. from Search / Paper Folder tab) and highlights it!
+    pub fn open_containing_folder(&mut self, target: &Path) {
+        let Some(parent) = target.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let fname = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase());
+        let ap = self.active_pane;
+        self.open_new_tab(ap, parent);
+        self.panes[ap].active_mut().pending_select_name = fname;
+    }
+
+    /// Dual-Pane Folder Compare (`F8` / `compare`): highlights unique or newer/changed files on both panes!
+    pub fn compare_panes(&mut self) {
+        if self.config.pane_layout == PaneLayoutMode::Single {
+            self.status_toast = Some("Compare requires Dual Pane mode (press Dual)".into());
+            return;
+        }
+        let map0: HashMap<String, (u64, u64)> = self.panes[0]
+            .active()
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| (e.name_lower.clone(), (e.size, e.modified)))
+            .collect();
+        let map1: HashMap<String, (u64, u64)> = self.panes[1]
+            .active()
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| (e.name_lower.clone(), (e.size, e.modified)))
+            .collect();
+
+        let mut sel0 = 0usize;
+        {
+            let tab0 = self.panes[0].active_mut();
+            tab0.selected.clear();
+            for (vis_idx, &raw_idx) in tab0.visible_indices.iter().enumerate() {
+                if let Some(e) = tab0.entries.get(raw_idx) {
+                    if e.is_dir() {
+                        continue;
+                    }
+                    let diff = match map1.get(&e.name_lower) {
+                        None => true,
+                        Some(&(sz1, m1)) => e.size != sz1 || e.modified > m1,
+                    };
+                    if diff {
+                        tab0.selected.insert(vis_idx);
+                        sel0 += 1;
+                    }
+                }
+            }
+        }
+        let mut sel1 = 0usize;
+        {
+            let tab1 = self.panes[1].active_mut();
+            tab1.selected.clear();
+            for (vis_idx, &raw_idx) in tab1.visible_indices.iter().enumerate() {
+                if let Some(e) = tab1.entries.get(raw_idx) {
+                    if e.is_dir() {
+                        continue;
+                    }
+                    let diff = match map0.get(&e.name_lower) {
+                        None => true,
+                        Some(&(sz0, m0)) => e.size != sz0 || e.modified > m0,
+                    };
+                    if diff {
+                        tab1.selected.insert(vis_idx);
+                        sel1 += 1;
+                    }
+                }
+            }
+        }
+        self.status_toast = Some(format!(
+            "Compare: Pane 1 has {} diff/newer, Pane 2 has {} diff/newer",
+            sel0, sel1
+        ));
+    }
+
+    /// `zoxide`-style Instant Fuzzy Folder Jump (`Ctrl+J`)
+    pub fn open_quick_jump(&mut self) {
+        self.focus = InputFocus::QuickJumpModal;
+        self.input_buffer.clear();
+        self.quick_jump_cursor = 0;
+        self.update_quick_jump_results();
+    }
+
+    pub fn update_quick_jump_results(&mut self) {
+        let q = self.input_buffer.trim();
+        let mut out: Vec<PathBuf> = Vec::with_capacity(14);
+        let tokens: Vec<String> = q
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // 1. Recent & Favorite folders first (highest relevance, instant!)
+        for fav in &self.config.favorites {
+            let low = fav.to_lowercase();
+            if tokens.is_empty() || tokens.iter().all(|t| low.contains(t.as_str())) {
+                let p = PathBuf::from(fav);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        for rec in &self.mini_tree.paths {
+            let low = rec.to_string_lossy().to_lowercase();
+            if tokens.is_empty() || tokens.iter().all(|t| low.contains(t.as_str())) {
+                if !out.contains(rec) {
+                    out.push(rec.clone());
+                }
+            }
+        }
+        // 2. Built-in InstantIndex folders (< 2ms across all local drives!)
+        if !tokens.is_empty() && out.len() < 10 {
+            let need = 10 - out.len();
+            for p in self.instant_index.query_folders(q, need + 6) {
+                if !out.contains(&p) {
+                    out.push(p);
+                    if out.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+        out.truncate(10);
+        self.quick_jump_results = out;
+        if self.quick_jump_cursor >= self.quick_jump_results.len() {
+            self.quick_jump_cursor = 0;
         }
     }
 
@@ -786,8 +1086,7 @@ impl AppState {
             tab.last_scan_ms = ms;
             tab.loading = false;
             let cfg = self.config.clone();
-            let ghost = self.ghost_filter.clone();
-            tab.rebuild_visible(&cfg, &ghost);
+            tab.rebuild_visible(&cfg);
             self.panes[pane_idx].tabs.push(tab);
             self.panes[pane_idx].active_tab = self.panes[pane_idx].tabs.len() - 1;
             let mode_tag = if self.instant_index.used_mft() { "MFT" } else { "Index" };
@@ -895,38 +1194,13 @@ impl AppState {
     fn refresh_open_paper_tabs(&mut self) {
         let entries = self.paper_folder.to_entries();
         let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
         for p in &mut self.panes {
             for t in &mut p.tabs {
                 if t.is_paper_view {
                     t.entries = entries.clone();
-                    t.rebuild_visible(&cfg, &ghost);
+                    t.rebuild_visible(&cfg);
                 }
             }
-        }
-    }
-
-    pub fn add_catalog_tool(&mut self, exe_path: PathBuf) {
-        let name = exe_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Tool")
-            .to_string();
-        let cmd = exe_path.to_string_lossy().into_owned();
-        self.catalog.items.push(crate::power::catalog::CatalogItem {
-            category: "TOOLS".into(),
-            name: name.clone(),
-            action: crate::power::catalog::CatalogAction::OpenApp(cmd),
-        });
-        self.catalog.save(&self.data_dir);
-        self.status_toast = Some(format!("Added '{}' to Catalog TOOLS", name));
-    }
-
-    pub fn remove_catalog_item_at(&mut self, idx: usize) {
-        if idx < self.catalog.items.len() {
-            let removed = self.catalog.items.remove(idx);
-            self.catalog.save(&self.data_dir);
-            self.status_toast = Some(format!("Removed '{}' from Catalog", removed.name));
         }
     }
 
@@ -938,13 +1212,13 @@ impl AppState {
         tab.is_paper_view = true;
         tab.loading = false;
         tab.entries = self.paper_folder.to_entries();
-        tab.rebuild_visible(&self.config, &self.ghost_filter);
+        tab.rebuild_visible(&self.config);
         self.panes[pane_idx].tabs.push(tab);
         self.panes[pane_idx].active_tab = self.panes[pane_idx].tabs.len() - 1;
         self.update_preview();
     }
 
-    /// Stage 2 (2.8): Apply color label (`Ctrl+1..6`, `Ctrl+0`) to selected files
+    /// Apply color label (`Ctrl+1..6`, `Ctrl+0`) to selected files
     pub fn apply_label_to_selection(&mut self, label: LabelColor) {
         let paths = self.active_pane_ref().active().selected_paths();
         if paths.is_empty() {
@@ -956,53 +1230,6 @@ impl AppState {
         self.tags.save(&self.data_dir);
         self.status_toast = Some(format!("Label '{}' applied ({} item(s))", label.name(), paths.len()));
         self.update_preview();
-    }
-
-    /// Stage 2 (2.11): Toggle global Ghost Filter (`Ctrl+G`)
-    pub fn toggle_ghost_filter(&mut self) {
-        self.ghost_filter.enabled = !self.ghost_filter.enabled;
-        let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
-        for p in &mut self.panes {
-            p.active_mut().rebuild_visible(&cfg, &ghost);
-        }
-        self.status_toast = Some(if self.ghost_filter.enabled {
-            "Ghost Filter ON (hiding dotfiles/clutter)".to_string()
-        } else {
-            "Ghost Filter OFF".to_string()
-        });
-    }
-
-    /// Stage 2 (2.10): Cycle Visual Filter Preset
-    pub fn cycle_visual_preset(&mut self) {
-        self.visual_preset = self.visual_preset.cycle();
-        let pat = self.visual_preset.filter_pattern().to_string();
-        let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
-        let tab = self.active_pane_mut().active_mut();
-        tab.live_filter = pat;
-        tab.rebuild_visible(&cfg, &ghost);
-        self.status_toast = Some(format!("Visual Filter: {}", self.visual_preset.label()));
-    }
-
-    /// Stage 2 (2.3): Save current pane tabs as a Tabset
-    pub fn save_current_tabset(&mut self) {
-        let pane_idx = self.active_pane;
-        let saved: Vec<crate::config::settings::SavedTab> = self.panes[pane_idx]
-            .tabs
-            .iter()
-            .filter(|t| !t.is_search_tab && !t.is_paper_view)
-            .map(|t| crate::config::settings::SavedTab {
-                path: t.path.to_string_lossy().into_owned(),
-                label: t.custom_label.clone(),
-                locked: t.locked,
-                pinned: t.pinned,
-            })
-            .collect();
-        let name = format!("Workspace {}", self.tabsets.sets.len() + 1);
-        self.tabsets.save_set(name.clone(), saved);
-        self.tabsets.save(&self.data_dir);
-        self.status_toast = Some(format!("Saved Tabset '{}'", name));
     }
 
     /// Stage 2 (2.16): Compute SHA-256 + MD5 of currently selected file into Preview/Info Panel
@@ -1063,14 +1290,14 @@ impl AppState {
         tab.custom_label = Some(format!("Dups ({})", count));
         tab.loading = false;
         tab.entries = dups;
-        tab.rebuild_visible(&self.config, &self.ghost_filter);
+        tab.rebuild_visible(&self.config);
         self.panes[pane_idx].tabs.push(tab);
         self.panes[pane_idx].active_tab = self.panes[pane_idx].tabs.len() - 1;
         self.status_toast = Some(format!("Duplicate Finder: {} matching file(s)", count));
         self.update_preview();
     }
 
-    /// Stage 2 (2.17): SIMD Content Search (`grep`) into a new Finding Tab
+    /// SIMD Content Search (`grep`) into a new Finding Tab
     pub fn run_content_search(&mut self, query: String) {
         let pane_idx = self.active_pane;
         let root = self.panes[pane_idx].active().path.clone();
@@ -1083,16 +1310,16 @@ impl AppState {
         tab.custom_label = Some(format!("Grep: {} ({})", query, count));
         tab.loading = false;
         tab.entries = hits;
-        tab.rebuild_visible(&self.config, &self.ghost_filter);
+        tab.rebuild_visible(&self.config);
         self.panes[pane_idx].tabs.push(tab);
         self.panes[pane_idx].active_tab = self.panes[pane_idx].tabs.len() - 1;
         self.status_toast = Some(format!("Content search '{}': {} file(s)", query, count));
         self.update_preview();
     }
 
-    /// Stage 2 (2.26 & 2.27): Built-in Command & Scripting Engine dispatcher
+    /// Command Palette action dispatcher (`Ctrl+K`)
     pub fn execute_script_command(&mut self, line: &str) {
-        use crate::power::scripting::{ScriptCmd, load_script_file, parse_command};
+        use crate::power::scripting::{ScriptCmd, parse_command};
         let Some(cmd) = parse_command(line) else {
             return;
         };
@@ -1129,10 +1356,9 @@ impl AppState {
             }
             ScriptCmd::Filter(pat) => {
                 let cfg = self.config.clone();
-                let ghost = self.ghost_filter.clone();
                 let tab = self.panes[ap].active_mut();
                 tab.live_filter = pat;
-                tab.rebuild_visible(&cfg, &ghost);
+                tab.rebuild_visible(&cfg);
             }
             ScriptCmd::Find(pat) => {
                 if !pat.is_empty() {
@@ -1215,32 +1441,10 @@ impl AppState {
                 tab.custom_label = Some(format!("Tag: {} ({})", query, count));
                 tab.loading = false;
                 tab.entries = entries;
-                tab.rebuild_visible(&self.config, &self.ghost_filter);
+                tab.rebuild_visible(&self.config);
                 self.panes[ap].tabs.push(tab);
                 self.panes[ap].active_tab = self.panes[ap].tabs.len() - 1;
                 self.status_toast = Some(format!("Found {} tagged item(s)", count));
-            }
-            ScriptCmd::Split(mb) => {
-                if let Some(p) = self.panes[ap].active().selected_paths().first() {
-                    match crate::power::folder_tools::split_file(p, mb) {
-                        Ok(parts) => {
-                            self.status_toast = Some(format!("Split into {} part(s)", parts));
-                            self.refresh_pane(ap);
-                        }
-                        Err(e) => self.status_toast = Some(e),
-                    }
-                }
-            }
-            ScriptCmd::Join => {
-                if let Some(p) = self.panes[ap].active().selected_paths().first() {
-                    match crate::power::folder_tools::join_split_files(p) {
-                        Ok(out) => {
-                            self.status_toast = Some(format!("Joined -> {}", out.display()));
-                            self.refresh_pane(ap);
-                        }
-                        Err(e) => self.status_toast = Some(e),
-                    }
-                }
             }
             ScriptCmd::ReadOnly => {
                 let paths = self.panes[ap].active().selected_paths();
@@ -1252,35 +1456,6 @@ impl AppState {
                 }
                 self.status_toast = Some(format!("Toggled Read-Only on {} item(s)", cnt));
                 self.refresh_pane(ap);
-            }
-            ScriptCmd::LoadTabset(name) => {
-                let found = self
-                    .tabsets
-                    .sets
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&name))
-                    .or_else(|| self.tabsets.sets.first())
-                    .cloned();
-                if let Some(ts) = found {
-                    let mut new_tabs = Vec::new();
-                    for st in &ts.tabs {
-                        let id = self.next_tab_id;
-                        self.next_tab_id += 1;
-                        let mut t = TabState::new(id, PathBuf::from(&st.path), &self.config);
-                        t.custom_label = st.label.clone();
-                        t.locked = st.locked;
-                        t.pinned = st.pinned;
-                        new_tabs.push(t);
-                    }
-                    if !new_tabs.is_empty() {
-                        self.panes[ap].tabs = new_tabs;
-                        self.panes[ap].active_tab = 0;
-                        self.refresh_pane(ap);
-                        self.status_toast = Some(format!("Loaded Tabset '{}'", ts.name));
-                    }
-                } else {
-                    self.status_toast = Some("No saved Tabsets yet (run 'tabset' first)".into());
-                }
             }
             ScriptCmd::Report(fmt) => {
                 let dir = self.panes[ap].active().path.clone();
@@ -1295,8 +1470,8 @@ impl AppState {
                 }
             }
             ScriptCmd::Branch => self.toggle_branch_view(),
-            ScriptCmd::Ghost => self.toggle_ghost_filter(),
             ScriptCmd::Dual => self.toggle_dual_pane(),
+            ScriptCmd::Compare => self.compare_panes(),
             ScriptCmd::Theme => self.toggle_theme(),
             ScriptCmd::Duplicates => self.run_duplicate_finder(),
             ScriptCmd::Sync { verify_hash } => {
@@ -1331,37 +1506,6 @@ impl AppState {
                 }
             }
             ScriptCmd::Hash => self.compute_selected_sha256(),
-            ScriptCmd::Shred => {
-                let paths = self.panes[ap].active().selected_paths();
-                let mut ok_cnt = 0;
-                for p in &paths {
-                    if crate::power::folder_tools::secure_shred_file(p).is_ok() {
-                        ok_cnt += 1;
-                    }
-                }
-                self.status_toast = Some(format!("Shredded {} file(s)", ok_cnt));
-                self.refresh_pane(ap);
-            }
-            ScriptCmd::SaveTabset => self.save_current_tabset(),
-            ScriptCmd::RunScript(path_str) => {
-                let p = if Path::new(&path_str).is_absolute() {
-                    PathBuf::from(&path_str)
-                } else {
-                    self.panes[ap].active().path.join(&path_str)
-                };
-                match load_script_file(&p) {
-                    Ok(cmds) => {
-                        let count = cmds.len();
-                        for c in cmds {
-                            if let Ok(line_str) = format_script_cmd(&c) {
-                                self.execute_script_command(&line_str);
-                            }
-                        }
-                        self.status_toast = Some(format!("Executed script ({} commands)", count));
-                    }
-                    Err(e) => self.status_toast = Some(format!("Script error: {}", e)),
-                }
-            }
             ScriptCmd::Unknown(raw) => {
                 self.status_toast = Some(format!("Unknown command: {}", raw));
             }
@@ -1370,7 +1514,7 @@ impl AppState {
 
     pub fn pin_current_to_quick_access(&mut self) {
         let tab = self.active_pane_ref().active();
-        if tab.is_search_tab || tab.is_paper_view || tab.is_archive_view {
+        if tab.is_search_tab || tab.is_paper_view || tab.is_archive_view || tab.is_computer_view {
             return;
         }
         let p = tab.path.to_string_lossy().into_owned();
@@ -1456,15 +1600,13 @@ impl AppState {
     pub fn toggle_hidden(&mut self) {
         self.config.show_hidden = !self.config.show_hidden;
         let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
         for p in &mut self.panes {
-            p.active_mut().rebuild_visible(&cfg, &ghost);
+            p.active_mut().rebuild_visible(&cfg);
         }
     }
 
     pub fn set_sort(&mut self, pane_idx: usize, col: SortColumn) {
         let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
         let tab = self.panes[pane_idx].active_mut();
         if tab.sort_col == col {
             tab.sort_dir = tab.sort_dir.toggle();
@@ -1472,7 +1614,7 @@ impl AppState {
             tab.sort_col = col;
             tab.sort_dir = SortDirection::Asc;
         }
-        tab.rebuild_visible(&cfg, &ghost);
+        tab.rebuild_visible(&cfg);
         self.save_current_fvs(pane_idx);
     }
 
@@ -1592,6 +1734,37 @@ impl AppState {
             self.preview = PreviewData::default();
             return;
         }
+        if tab.is_computer_view {
+            let Some(&raw_idx) = tab.visible_indices.get(tab.cursor) else {
+                self.preview = PreviewData::default();
+                return;
+            };
+            let Some(d) = tab.computer_drives.get(raw_idx) else {
+                self.preview = PreviewData::default();
+                return;
+            };
+            let meta = vec![
+                format!("Drive: {}", d.root_path.display()),
+                format!("Type: {}", d.drive_type),
+                format!("File System: {}", if d.file_system.is_empty() { "-" } else { &d.file_system }),
+                format!("Total: {}", crate::fs::format_gb_exact(d.total_bytes)),
+                format!("Used: {} ({:.2}%)", crate::fs::format_gb_exact(d.used_bytes), d.full_pct),
+                format!("Free: {}", crate::fs::format_gb_exact(d.free_bytes)),
+                format!("Per Cluster: {}", crate::fs::format_cluster_size(d.bytes_per_cluster)),
+                format!("Vol Serial: {}", if d.vol_serial.is_empty() { "-" } else { &d.vol_serial }),
+            ];
+            self.preview = PreviewData {
+                path: Some(d.root_path.clone()),
+                title: d.display_name.clone(),
+                meta_lines: meta,
+                text_preview: String::new(),
+                rich_blocks: Vec::new(),
+                is_hex: false,
+                sha256: None,
+                md5: None,
+            };
+            return;
+        }
         let Some(entry) = tab.entry_at_visible(tab.cursor) else {
             self.preview = PreviewData::default();
             return;
@@ -1688,8 +1861,8 @@ impl AppState {
 
     pub fn drain_worker_events(&mut self) -> bool {
         let mut dirty = false;
+        let mut preview_dirty = false;
         let cfg = self.config.clone();
-        let ghost = self.ghost_filter.clone();
 
         while let Ok(res) = self.scanner.rx.try_recv() {
             if let Some(tab) = self.panes[res.pane_idx]
@@ -1697,14 +1870,32 @@ impl AppState {
                 .iter_mut()
                 .find(|t| t.id == res.tab_id)
             {
-                tab.entries = res.entries;
+                if let Some(drives) = res.drives_info {
+                    tab.computer_drives = drives;
+                    tab.entries.clear();
+                } else {
+                    tab.entries = res.entries;
+                }
                 tab.last_scan_ms = res.elapsed_ms;
                 tab.free_bytes = res.free_bytes;
                 tab.total_bytes = res.total_bytes;
                 tab.loading = false;
                 tab.error = res.error;
-                tab.rebuild_visible(&cfg, &ghost);
+                tab.rebuild_visible(&cfg);
+                if let Some(target_name) = tab.pending_select_name.take() {
+                    if let Some(vis_pos) = tab.visible_indices.iter().position(|&raw_idx| {
+                        tab.entries
+                            .get(raw_idx)
+                            .is_some_and(|e| e.name_lower == target_name)
+                    }) {
+                        tab.cursor = vis_pos;
+                        tab.selected.clear();
+                        tab.selected.insert(vis_pos);
+                        tab.scroll_y = (vis_pos as f32 * 28.0 - 120.0).max(0.0);
+                    }
+                }
                 dirty = true;
+                preview_dirty = true;
             }
         }
 
@@ -1716,18 +1907,26 @@ impl AppState {
         }
 
         while let Ok(prog) = self.file_ops.rx.try_recv() {
+            let was_active = self.copy_progress.is_some();
             let finished = !prog.active;
             if let Some(ref msg) = prog.finished_ok {
                 self.status_toast = Some(msg.clone());
             } else if let Some(ref err) = prog.error {
                 self.status_toast = Some(format!("Op error: {}", err));
             }
+            if !was_active && prog.active {
+                self.progress_card_collapsed = false;
+                self.progress_card_force_open = false;
+            }
             self.copy_progress = if prog.active { Some(prog) } else { None };
             if finished {
+                self.progress_card_collapsed = false;
+                self.progress_card_force_open = false;
                 self.refresh_pane(0);
                 if self.config.pane_layout != PaneLayoutMode::Single {
                     self.refresh_pane(1);
                 }
+                preview_dirty = true;
             }
             dirty = true;
         }
@@ -1740,12 +1939,15 @@ impl AppState {
             {
                 tab.entries.extend(item.entries);
                 tab.loading = !item.done;
-                tab.rebuild_visible(&cfg, &ghost);
+                tab.rebuild_visible(&cfg);
                 dirty = true;
+                if item.done {
+                    preview_dirty = true;
+                }
             }
         }
 
-        if dirty {
+        if preview_dirty {
             self.update_preview();
         }
         dirty
@@ -1768,53 +1970,135 @@ impl AppState {
         self.config.save(&self.data_dir);
         self.mini_tree.save(&self.data_dir);
         self.tags.save(&self.data_dir);
-        self.catalog.save(&self.data_dir);
-        self.tabsets.save(&self.data_dir);
         self.paper_folder.save(&self.data_dir);
     }
 }
 
-fn format_script_cmd(cmd: &crate::power::scripting::ScriptCmd) -> Result<String, ()> {
-    use crate::power::scripting::ScriptCmd;
-    Ok(match cmd {
-        ScriptCmd::Goto(a) => format!("goto {}", a),
-        ScriptCmd::NewDir(a) => format!("newdir {}", a),
-        ScriptCmd::NewFile(a) => format!("newfile {}", a),
-        ScriptCmd::Filter(a) => format!("filter {}", a),
-        ScriptCmd::Find(a) => format!("find {}", a),
-        ScriptCmd::Grep(a) => format!("grep {}", a),
-        ScriptCmd::Rename(a) => format!("rename {}", a),
-        ScriptCmd::Label(a) => format!("label {}", a),
-        ScriptCmd::AddTag(a) => format!("addtag {}", a),
-        ScriptCmd::Comment(a) => format!("comment {}", a),
-        ScriptCmd::FindTag(a) => format!("findtag {}", a),
-        ScriptCmd::Report(a) => format!("report {}", a),
-        ScriptCmd::Branch => "branch".into(),
-        ScriptCmd::Ghost => "ghost".into(),
-        ScriptCmd::Dual => "dual".into(),
-        ScriptCmd::Theme => "theme".into(),
-        ScriptCmd::Duplicates => "dup".into(),
-        ScriptCmd::Sync { verify_hash } => if *verify_hash { "sync hash".into() } else { "sync".into() },
-        ScriptCmd::Sizes => "sizes".into(),
-        ScriptCmd::CopyTree => "copytree".into(),
-        ScriptCmd::Hash => "hash".into(),
-        ScriptCmd::Shred => "shred".into(),
-        ScriptCmd::Split(mb) => format!("split {}", mb),
-        ScriptCmd::Join => "join".into(),
-        ScriptCmd::ReadOnly => "readonly".into(),
-        ScriptCmd::SaveTabset => "tabset".into(),
-        ScriptCmd::LoadTabset(a) => format!("loadset {}", a),
-        ScriptCmd::RunScript(_) | ScriptCmd::Unknown(_) => return Err(()),
-    })
+fn read_file_head_safe(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let read_sync = move |p: &Path| -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let open_res = fs::File::open(p).or_else(|_| {
+            let lp = crate::fs::scanner::to_long_path(p);
+            fs::File::open(lp)
+        });
+        let mut f = open_res.map_err(|e| format!("Unable to open file: {}", e))?;
+        let mut buf = vec![0u8; max_bytes];
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("Unable to read file: {}", e))?;
+        buf.truncate(n);
+        Ok(buf)
+    };
+
+    // Guard network/UNC preview reads with a 400ms timeout so a busy/offline NAS NEVER hangs the UI!
+    if crate::fs::is_network_or_unc_path(path) {
+        let p_owned = path.to_path_buf();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(read_sync(&p_owned));
+        });
+        match rx.recv_timeout(std::time::Duration::from_millis(400)) {
+            Ok(res) => res,
+            Err(_) => Err("Network preview timed out (busy/offline)".into()),
+        }
+    } else {
+        read_sync(path)
+    }
+}
+
+/// Decodes UTF-16 LE/BE (with or without BOM), UTF-8 (handling 4KB edge truncation cleanly),
+/// and Windows system ANSI/CP949 text files so Windows `.inf`, `.ini`, `.txt`, and `.log`
+/// files always preview as readable text instead of being misclassified as binary.
+fn decode_text_preview(buf: &[u8]) -> Option<String> {
+    if buf.is_empty() {
+        return Some(String::new());
+    }
+    // 1. UTF-16 LE with BOM (`FF FE`)
+    if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
+        let payload = &buf[2..];
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // 2. UTF-16 BE with BOM (`FE FF`)
+    if buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
+        let payload = &buf[2..];
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // 3. BOM-less UTF-16 LE heuristic (common in Windows driver .inf/.ini files)
+    if buf.len() >= 4 {
+        let sample_pairs = (buf.len() / 2).min(64);
+        let ascii_utf16_pairs = buf
+            .chunks_exact(2)
+            .take(sample_pairs)
+            .filter(|c| c[1] == 0 && (c[0] == b'\t' || c[0] == b'\r' || c[0] == b'\n' || (0x20..=0x7E).contains(&c[0])))
+            .count();
+        if sample_pairs >= 4 && ascii_utf16_pairs * 10 >= sample_pairs * 7 {
+            let units: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+    }
+
+    // 4. Reject true binary files (contains NUL byte or excessive non-whitespace control bytes)
+    if buf.contains(&0) {
+        return None;
+    }
+    let bad_ctrl = buf
+        .iter()
+        .filter(|&&b| b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n' && b != 0x0C && b != 0x1B)
+        .count();
+    if bad_ctrl * 50 > buf.len().max(1) {
+        return None;
+    }
+
+    // 5. UTF-8 (strip optional UTF-8 BOM + safely ignore incomplete trailing char at 4KB head cutoff)
+    let slice = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &buf[3..]
+    } else {
+        buf
+    };
+    match std::str::from_utf8(slice) {
+        Ok(s) => return Some(s.to_string()),
+        Err(e) if e.error_len().is_none() => {
+            if let Ok(s) = std::str::from_utf8(&slice[..e.valid_up_to()]) {
+                return Some(s.to_string());
+            }
+        }
+        Err(_) => {}
+    }
+
+    // 6. Legacy Windows ANSI / CP949 (EUC-KR) text via Win32 MultiByteToWideChar(CP_ACP)
+    use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    unsafe {
+        let needed = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), slice, None);
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                CP_ACP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                slice,
+                Some(&mut wide),
+            );
+            if written > 0 {
+                return Some(String::from_utf16_lossy(&wide[..written as usize]));
+            }
+        }
+    }
+    None
 }
 
 fn read_text_head(path: &Path, max_bytes: usize) -> Option<String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    let buf = read_file_head_safe(path, max_bytes).ok()?;
+    decode_text_preview(&buf).or_else(|| Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn load_quick_preview(path: &Path, allow_text: bool, allow_hex: bool) -> (String, bool) {
@@ -1838,31 +2122,18 @@ fn load_quick_preview(path: &Path, allow_text: bool, allow_hex: bool) -> (String
             }
         }
     }
-    let open_res = fs::File::open(path).or_else(|_| {
-        let lp = crate::fs::scanner::to_long_path(path);
-        fs::File::open(lp)
-    });
-    let mut f = match open_res {
-        Ok(f) => f,
-        Err(e) => return (format!("(Unable to open file: {})", e), false),
+    let buf = match read_file_head_safe(path, 4096) {
+        Ok(b) => b,
+        Err(e) => return (format!("({})", e), false),
     };
-    use std::io::Read;
-    let mut buf = vec![0u8; 4096];
-    let Ok(n) = f.read(&mut buf) else {
-        return (String::from("(Unable to read file)"), false);
-    };
-    buf.truncate(n);
-    if n == 0 {
+    if buf.is_empty() {
         return (String::from("(Empty file)"), false);
     }
-    let has_nul = buf.contains(&0);
-    if !has_nul {
-        if let Ok(text) = std::str::from_utf8(&buf) {
-            if allow_text {
-                return (text.to_string(), false);
-            } else if !allow_hex {
-                return (String::from("(Text preview disabled in Settings F9)"), false);
-            }
+    if let Some(text) = decode_text_preview(&buf) {
+        if allow_text {
+            return (text, false);
+        } else if !allow_hex {
+            return (String::from("(Text preview disabled in Settings F9)"), false);
         }
     }
     if !allow_hex {

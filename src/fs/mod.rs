@@ -14,7 +14,8 @@ pub use ops::{
     OpKind,
 };
 pub use scanner::{
-    ScannerWorker, is_network_or_unc_path, list_drives_categorized, list_subfolders_fast,
+    DriveInfo, MY_COMPUTER_URI, ScannerWorker, format_cluster_size, format_gb_exact,
+    is_network_or_unc_path, list_drives_categorized, list_subfolders_fast,
 };
 pub use search::{SearchQuery, SearchWorker};
 pub use sort_filter::apply_filter_and_sort;

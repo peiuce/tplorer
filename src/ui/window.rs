@@ -3,19 +3,19 @@ use crate::app::{
     PreviewData, UiTarget,
 };
 use crate::config::{PaneLayoutMode, SortColumn, ThemeMode, ViewMode};
-use crate::fs::ops::{FileOpCommand, OpKind, WM_COPY_PROGRESS, delete_to_recycle_bin};
+use crate::fs::ops::{FileOpCommand, OpKind, WM_COPY_PROGRESS};
 use crate::fs::scanner::WM_SCAN_COMPLETE;
 use crate::fs::search::WM_SEARCH_RESULT;
 use crate::fs::watcher::WM_DIR_CHANGED;
 use crate::power::LabelColor;
 use crate::shell::{
-    copy_files_to_os_clipboard, copy_text_to_clipboard, extract_hdrop_paths,
-    open_with_default_app, read_files_from_os_clipboard, read_text_from_clipboard,
-    show_folder_background_context_menu, show_properties_dialog, show_shell_context_menu,
-    start_ole_drag_drop,
+    WM_PREVIEW_READY, copy_files_to_os_clipboard, copy_text_to_clipboard, extract_hdrop_paths,
+    open_with_default_app, paste_clipboard_image_or_text_to_dir, read_files_from_os_clipboard,
+    read_text_from_clipboard, show_folder_background_context_menu, show_properties_dialog,
+    show_shell_context_menu, start_ole_drag_drop,
 };
 use crate::ui::renderer::{
-    LeftEntryAction, ROW_H, RenderOverlayRects, Renderer, UiLayout, compute_layout,
+    LeftEntryAction, LeftItemKind, ROW_H, RenderOverlayRects, Renderer, UiLayout, compute_layout,
     compute_rename_box_rect,
 };
 use std::cell::RefCell;
@@ -38,8 +38,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_F6, VK_F9, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_F6, VK_F8, VK_F9, VK_F10, VK_HOME, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -48,7 +48,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcW,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_NOHIDESEL, ES_READONLY,
     GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HTCLIENT,
     IDC_ARROW, IDC_SIZEWE, LoadCursorW, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
@@ -881,11 +881,11 @@ pub fn run_app() -> windows::core::Result<()> {
         std::mem::transmute::<isize, WNDPROC>(prev)
     };
 
-    let brush_dark = unsafe { CreateSolidBrush(COLORREF(0x0017_1414)) }; // #141417 (bg_input)
+    let brush_dark = unsafe { CreateSolidBrush(COLORREF(0x0015_110F)) }; // #0F1115 (bg_input)
     let brush_light = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) };
-    let brush_panel_dark = unsafe { CreateSolidBrush(COLORREF(0x001B_1818)) }; // #18181B (bg_window)
-    let brush_panel_light = unsafe { CreateSolidBrush(COLORREF(0x00F6_F4F3)) }; // #F3F4F6 (bg_window)
-    let brush_surface_dark = unsafe { CreateSolidBrush(COLORREF(0x0022_1E1E)) }; // #1E1E22 (bg_surface)
+    let brush_panel_dark = unsafe { CreateSolidBrush(COLORREF(0x001B_1614)) }; // #14161B (bg_window)
+    let brush_panel_light = unsafe { CreateSolidBrush(COLORREF(0x00F8_F3F1)) }; // #F1F3F8 (bg_window)
+    let brush_surface_dark = unsafe { CreateSolidBrush(COLORREF(0x0022_1C1A)) }; // #1A1C22 (bg_surface)
     let brush_surface_light = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) }; // #FFFFFF (bg_surface)
     let init_theme = state.config.theme_mode;
 
@@ -922,10 +922,17 @@ pub fn run_app() -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    // Drop Direct2D / DirectWrite / COM / DirWatcher resources BEFORE OleUninitialize()
+    // so TLS teardown can never deadlock against COM or Windows Loader Lock!
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = None;
+    });
+    unsafe {
         OleUninitialize();
     }
-
-    Ok(())
+    // Instant clean exit so background Rayon / COM MTA worker threads never stall shutdown
+    std::process::exit(0);
 }
 
 fn apply_dwm_theme(hwnd: HWND, mode: ThemeMode) {
@@ -969,7 +976,8 @@ fn same_volume(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 fn is_valid_folder_drop(sources: &[PathBuf], dest: &std::path::Path, is_copy: bool) -> bool {
-    if !dest.exists() || !dest.is_dir() {
+    // NEVER call synchronous `dest.exists()` / `dest.is_dir()` on network/UNC paths during WM_MOUSEMOVE!
+    if !crate::fs::is_network_or_unc_path(dest) && (!dest.exists() || !dest.is_dir()) {
         return false;
     }
     for src in sources {
@@ -1055,7 +1063,7 @@ fn resolve_drop_target(
             UiTarget::LeftItem(idx) => {
                 if let Some(item) = layout.left_items.get(*idx) {
                     match &item.action {
-                        LeftEntryAction::Navigate(dir) => {
+                        LeftEntryAction::Navigate(dir) if dir != crate::fs::MY_COMPUTER_URI => {
                             let dst = crate::app::normalize_dir_path(PathBuf::from(dir));
                             let is_copy = calc_copy(&dst);
                             if is_valid_folder_drop(sources, &dst, is_copy) {
@@ -1064,11 +1072,11 @@ fn resolve_drop_target(
                                 return (Some(DropTargetKind::Folder(dst)), lbl, is_copy, None, None, Some(hit));
                             }
                         }
+                        LeftEntryAction::Navigate(_) => {}
                         LeftEntryAction::OpenPaperTab => {
                             let lbl = format!("Add {} item(s) → Paper Folder", n);
                             return (Some(DropTargetKind::PaperFolder), lbl, true, None, None, Some(hit));
                         }
-                        _ => {}
                     }
                 }
             }
@@ -1199,6 +1207,14 @@ fn hit_test_target(layout: &UiLayout, state: &AppState, mx: f32, my: f32) -> Opt
         }
         return None;
     }
+    if state.focus == InputFocus::QuickJumpModal {
+        for (idx, (rect, _, _)) in layout.quick_jump_rows.iter().enumerate() {
+            if rect.contains(mx, my) {
+                return Some(UiTarget::QuickJumpRow(idx));
+            }
+        }
+        return None;
+    }
     if state.focus == InputFocus::CommandPalette {
         for (idx, &(rect, _, _)) in layout.palette_rows.iter().enumerate() {
             if rect.contains(mx, my) {
@@ -1244,11 +1260,6 @@ fn hit_test_target(layout: &UiLayout, state: &AppState, mx: f32, my: f32) -> Opt
             return Some(UiTarget::NetworkAdd);
         }
     }
-    if let Some(cat_r) = layout.catalog_add_tool_btn {
-        if cat_r.contains(mx, my) {
-            return Some(UiTarget::CatalogAddTool);
-        }
-    }
     for (idx, item) in layout.left_items.iter().enumerate() {
         if let (Some(tog_r), Some(ep)) = (item.toggle_rect, &item.expand_path) {
             if tog_r.contains(mx, my) {
@@ -1259,19 +1270,64 @@ fn hit_test_target(layout: &UiLayout, state: &AppState, mx: f32, my: f32) -> Opt
             return Some(UiTarget::LeftItem(idx));
         }
     }
+    // Non-modal floating progress card buttons (checked BEFORE file list beneath it!)
+    if let Some(card) = layout.progress_card {
+        if card.contains(mx, my) {
+            if let Some(cr) = layout.progress_card_cancel_btn {
+                if cr.contains(mx, my) {
+                    return Some(UiTarget::StatusCancelOp);
+                }
+            }
+            if let Some(pr) = layout.progress_card_pause_btn {
+                if pr.contains(mx, my) {
+                    return Some(UiTarget::StatusPauseOp);
+                }
+            }
+            if let Some(mr) = layout.progress_card_min_btn {
+                if mr.contains(mx, my) {
+                    return Some(UiTarget::ProgressCardToggle);
+                }
+            }
+            return None;
+        }
+    }
+    if let Some(cr) = layout.status_cancel_btn {
+        if cr.contains(mx, my) {
+            return Some(UiTarget::StatusCancelOp);
+        }
+    }
+    if let Some(pr) = layout.status_pause_btn {
+        if pr.contains(mx, my) {
+            return Some(UiTarget::StatusPauseOp);
+        }
+    }
+    if let Some(tr) = layout.status_toggle_btn {
+        if tr.contains(mx, my) {
+            return Some(UiTarget::ProgressCardToggle);
+        }
+    }
     for (p_idx, pl) in layout.panes.iter().enumerate() {
         if pl.tab_bar.contains(mx, my) {
             let count = state.panes[p_idx].tabs.len();
-            let tw = 156.0f32
-                .min((pl.tab_bar.w - 44.0) / count.max(1) as f32)
-                .max(68.0);
-            let tabs_end = pl.tab_bar.x + 6.0 + count as f32 * (tw + 3.0);
-            if mx >= tabs_end && mx <= tabs_end + 28.0 {
+            let tw = 164.0f32
+                .min((pl.tab_bar.w - 48.0) / count.max(1) as f32)
+                .max(76.0);
+            let tabs_start = pl.tab_bar.x + 8.0;
+            let tabs_end = tabs_start + count as f32 * (tw + 4.0);
+            if mx >= tabs_end && mx <= tabs_end + 26.0 {
                 return Some(UiTarget::PaneNewTab(p_idx));
             }
-            let ti = ((mx - pl.tab_bar.x - 6.0) / (tw + 3.0)).floor() as isize;
-            if ti >= 0 && (ti as usize) < count {
-                return Some(UiTarget::PaneTab(p_idx, ti as usize));
+            let rel_x = mx - tabs_start;
+            if rel_x >= 0.0 {
+                let ti = (rel_x / (tw + 4.0)).floor() as usize;
+                let within_tab = rel_x - ti as f32 * (tw + 4.0);
+                if ti < count && within_tab <= tw {
+                    let is_locked = state.panes[p_idx].tabs[ti].locked;
+                    if count > 1 && !is_locked && within_tab >= tw - 22.0 && within_tab <= tw - 3.0 {
+                        return Some(UiTarget::PaneTabClose(p_idx, ti));
+                    }
+                    return Some(UiTarget::PaneTab(p_idx, ti));
+                }
             }
         }
         if pl.col_header.contains(mx, my) {
@@ -1319,12 +1375,12 @@ unsafe extern "system" fn wnd_proc(
                 let is_qp = ctrl == r.quick_peek_edit;
                 unsafe {
                     if dark {
-                        SetTextColor(hdc, COLORREF(0x00F5_F4F4)); // #F4F4F5
+                        SetTextColor(hdc, COLORREF(0x00F4_EEEC)); // #ECEEF4
                         if is_qp {
-                            SetBkColor(hdc, COLORREF(0x0022_1E1E)); // #1E1E22
+                            SetBkColor(hdc, COLORREF(0x0022_1C1A)); // #1A1C22
                             Some(LRESULT(r.brush_surface_dark.0 as isize))
                         } else {
-                            SetBkColor(hdc, COLORREF(0x001B_1818)); // #18181B
+                            SetBkColor(hdc, COLORREF(0x001B_1614)); // #14161B
                             Some(LRESULT(r.brush_panel_dark.0 as isize))
                         }
                     } else {
@@ -1333,7 +1389,7 @@ unsafe extern "system" fn wnd_proc(
                             SetBkColor(hdc, COLORREF(0x00FF_FFFF)); // #FFFFFF
                             Some(LRESULT(r.brush_surface_light.0 as isize))
                         } else {
-                            SetBkColor(hdc, COLORREF(0x00F6_F4F3)); // #F3F4F6
+                            SetBkColor(hdc, COLORREF(0x00F8_F3F1)); // #F1F3F8
                             Some(LRESULT(r.brush_panel_light.0 as isize))
                         }
                     }
@@ -1349,8 +1405,8 @@ unsafe extern "system" fn wnd_proc(
                 let dark = r.state.config.theme_mode == ThemeMode::Dark;
                 unsafe {
                     if dark {
-                        SetTextColor(hdc, COLORREF(0x00F5_F4F4));
-                        SetBkColor(hdc, COLORREF(0x0017_1414));
+                        SetTextColor(hdc, COLORREF(0x00F4_EEEC));
+                        SetBkColor(hdc, COLORREF(0x0015_110F));
                         Some(LRESULT(r.brush_dark.0 as isize))
                     } else {
                         SetTextColor(hdc, COLORREF(0x0027_1811));
@@ -1419,6 +1475,10 @@ unsafe extern "system" fn wnd_proc(
                 let _ = EndPaint(hwnd, &ps);
             }
             sync_preview_edits(overlay_rects);
+            LRESULT(0)
+        }
+        WM_PREVIEW_READY => {
+            invalidate(hwnd);
             LRESULT(0)
         }
         WM_SCAN_COMPLETE | WM_COPY_PROGRESS | WM_SEARCH_RESULT => {
@@ -1604,7 +1664,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
-                    if r.state.hover_row != new_hover || (r.state.hover_box_enabled && new_hover.is_some()) {
+                    if r.state.hover_row != new_hover {
                         r.state.hover_row = new_hover;
                         changed = true;
                     }
@@ -1829,6 +1889,24 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 {
+                RUNTIME.with(|rt| {
+                    if let Some(ref mut r) = *rt.borrow_mut() {
+                        if r.state.focus == InputFocus::List && !r.state.quick_peek {
+                            let ap = r.state.active_pane;
+                            if vk == VK_LEFT.0 {
+                                r.state.go_back(ap);
+                            } else if vk == VK_RIGHT.0 {
+                                r.state.go_forward(ap);
+                            } else if vk == VK_UP.0 {
+                                r.state.go_up(ap);
+                            }
+                        }
+                    }
+                });
+                invalidate(hwnd);
+                return LRESULT(0);
+            }
             if vk == VK_RETURN.0 {
                 handle_keydown(hwnd, vk);
                 return LRESULT(0);
@@ -1842,13 +1920,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            // Hide window immediately (0ms perceived close!), save session, then destroy cleanly
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             RUNTIME.with(|rt| {
                 if let Some(ref mut r) = *rt.borrow_mut() {
+                    r.state.file_ops.cancel_current();
                     r.state.save_session();
                 }
             });
             unsafe {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -1874,14 +1957,33 @@ fn handle_right_click(hwnd: HWND, mx: f32, my: f32) {
         return;
     }
 
-    // Right-click on Catalog or Paper Folder items in Left Panel
-    let clicked_cat_or_paper: Option<(crate::app::LeftPanelMode, usize)> = RUNTIME.with(|rt| {
+    // Right-click on a Tab in any pane's Tab Bar (Duplicate / Lock / Close Others / Close)
+    let clicked_tab: Option<(usize, usize)> = RUNTIME.with(|rt| {
         let Some(ref r) = *rt.borrow() else {
             return None;
         };
-        if r.state.left_mode != crate::app::LeftPanelMode::Catalog
-            && r.state.left_mode != crate::app::LeftPanelMode::Paper
-        {
+        let layout = compute_layout(
+            (client.right - client.left) as f32,
+            (client.bottom - client.top) as f32,
+            &r.state,
+        );
+        if let Some(UiTarget::PaneTab(p_idx, ti)) = hit_test_target(&layout, &r.state, mx, my) {
+            Some((p_idx, ti))
+        } else {
+            None
+        }
+    });
+    if let Some((p_idx, ti)) = clicked_tab {
+        show_tab_context_menu(hwnd, mx, my, p_idx, ti);
+        return;
+    }
+
+    // Right-click on Paper Folder items in Left Panel
+    let clicked_paper: Option<usize> = RUNTIME.with(|rt| {
+        let Some(ref r) = *rt.borrow() else {
+            return None;
+        };
+        if r.state.left_mode != crate::app::LeftPanelMode::Paper {
             return None;
         }
         let layout = compute_layout(
@@ -1891,22 +1993,18 @@ fn handle_right_click(hwnd: HWND, mx: f32, my: f32) {
         );
         for (idx, item) in layout.left_items.iter().enumerate() {
             if item.rect.contains(mx, my) {
-                return Some((r.state.left_mode, idx));
+                return Some(idx);
             }
         }
         None
     });
 
-    if let Some((mode, idx)) = clicked_cat_or_paper {
-        if mode == crate::app::LeftPanelMode::Catalog {
-            show_catalog_item_menu(hwnd, mx, my, idx);
-        } else {
-            show_paper_item_menu(hwnd, mx, my, idx);
-        }
+    if let Some(idx) = clicked_paper {
+        show_paper_item_menu(hwnd, mx, my, idx);
         return;
     }
 
-    // Right-click on Quick Access OR Network item in Left Panel
+    // Right-click on Quick Access OR Network item in Left Panel (My Computer is fixed & non-removable!)
     let clicked_left_special: Option<(bool, usize, String, bool)> = RUNTIME.with(|rt| {
         let Some(ref r) = *rt.borrow() else {
             return None;
@@ -1919,24 +2017,19 @@ fn handle_right_click(hwnd: HWND, mx: f32, my: f32) {
             (client.bottom - client.top) as f32,
             &r.state,
         );
-        let fav_len = r.state.config.favorites.len();
-        let local_len = r.state.drives.len();
-        let net_drv_len = r.state.net_drives.len();
-        for (idx, item) in layout.left_items.iter().enumerate() {
+        for item in &layout.left_items {
             if item.rect.contains(mx, my) {
-                if idx < fav_len {
-                    return Some((false, idx, r.state.config.favorites[idx].clone(), false));
-                }
-                let net_start = fav_len + local_len;
-                if idx >= net_start {
-                    let n_off = idx - net_start;
-                    if n_off < net_drv_len {
-                        return Some((true, n_off, r.state.net_drives[n_off].clone(), true));
+                match &item.kind {
+                    LeftItemKind::QuickAccess(fav_idx, p) => {
+                        return Some((false, *fav_idx, p.clone(), false));
                     }
-                    let c_off = n_off - net_drv_len;
-                    if let Some(p) = r.state.config.network_paths.get(c_off) {
-                        return Some((true, c_off, p.clone(), false));
+                    LeftItemKind::NetworkDrive(p) => {
+                        return Some((true, 0, p.clone(), true));
                     }
+                    LeftItemKind::NetworkCustom(p) => {
+                        return Some((true, 0, p.clone(), false));
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -1990,10 +2083,20 @@ fn handle_right_click(hwnd: HWND, mx: f32, my: f32) {
                         tab.selected.insert(row);
                         tab.cursor = row;
                     }
-                    let path = tab.entry_at_visible(row).map(|e| e.full_path(&tab.path));
+                    let path = if tab.is_computer_view {
+                        tab.visible_indices
+                            .get(row)
+                            .and_then(|&ri| tab.computer_drives.get(ri))
+                            .map(|d| d.root_path.clone())
+                    } else {
+                        tab.entry_at_visible(row).map(|e| e.full_path(&tab.path))
+                    };
                     r.state.update_preview();
                     invalidate(hwnd);
                     return path.map(|p| (p, false));
+                } else if tab.is_computer_view {
+                    invalidate(hwnd);
+                    return None;
                 } else {
                     // Right-clicked empty space -> current folder background context menu!
                     let dir = tab.path.clone();
@@ -2055,11 +2158,17 @@ fn show_fast_custom_context_menu(
     target_path: &PathBuf,
     is_bg: bool,
 ) -> bool {
-    let cm = RUNTIME.with(|rt| {
+    let (cm, is_virtual_list) = RUNTIME.with(|rt| {
         rt.borrow()
             .as_ref()
-            .map(|r| r.state.config.context_menu.clone())
-            .unwrap_or_default()
+            .map(|r| {
+                let tab = r.state.active_pane_ref().active();
+                (
+                    r.state.config.context_menu.clone(),
+                    tab.is_search_tab || tab.is_paper_view || tab.is_branch_view,
+                )
+            })
+            .unwrap_or_else(|| (Default::default(), false))
     });
     let is_dir = target_path.is_dir();
 
@@ -2096,6 +2205,9 @@ fn show_fast_custom_context_menu(
                 let _ = AppendMenuW(hmenu, MF_STRING, 301, w!("Open (Enter)"));
                 if is_dir {
                     let _ = AppendMenuW(hmenu, MF_STRING, 302, w!("Open in New Tab"));
+                }
+                if is_virtual_list {
+                    let _ = AppendMenuW(hmenu, MF_STRING, 305, w!("Open Containing Folder"));
                 }
                 need_sep = true;
             }
@@ -2274,17 +2386,6 @@ fn show_fast_custom_context_menu(
         _ => {}
     }
 
-    let mut open_exe_picker = false;
-    let mut open_catalog_tool_picker = false;
-    let mut open_toml_path: Option<PathBuf> = None;
-    let mut open_addr_edit_req: Option<(String, bool, InputFocus)> = None;
-
-    // Return keyboard focus to main window when clicking anywhere on the Direct2D surface
-    // (e.g. clicking back on the file list after copying text from the preview panel!)
-    unsafe {
-        let _ = SetFocus(hwnd);
-    }
-
     RUNTIME.with(|rt| {
         let Some(ref mut r) = *rt.borrow_mut() else {
             return;
@@ -2293,6 +2394,7 @@ fn show_fast_custom_context_menu(
         match cmd_id {
             301 => activate_cursor_item(&mut r.state),
             302 => r.state.open_new_tab(ap, target_path.clone()),
+            305 => r.state.open_containing_folder(target_path),
             310 => r.state.create_new_folder(),
             311 => r.state.execute_script_command("newfile NewText.txt"),
             312 => r.state.refresh_pane(ap),
@@ -2313,15 +2415,32 @@ fn show_fast_custom_context_menu(
                 }
             }
             322 => {
+                let dst = r.state.panes[ap].active().path.clone();
                 if let Some((paths, is_cut)) = read_files_from_os_clipboard(hwnd) {
-                    let dst = r.state.panes[ap].active().path.clone();
                     r.state.file_ops.enqueue(FileOpCommand {
                         kind: if is_cut { OpKind::Move } else { OpKind::Copy },
                         sources: paths,
                         dest_dir: Some(dst),
                     });
-                } else {
+                } else if r.state.clipboard.is_some() {
                     r.state.paste_internal();
+                } else if let Some(res) = paste_clipboard_image_or_text_to_dir(hwnd, &dst) {
+                    match res {
+                        Ok((saved, true)) => {
+                            r.state.file_ops.enqueue(FileOpCommand {
+                                kind: OpKind::Move,
+                                sources: vec![saved],
+                                dest_dir: Some(dst),
+                            });
+                            r.state.status_toast = Some("Uploading pasted clipboard item...".into());
+                        }
+                        Ok((saved, false)) => {
+                            let fname = saved.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                            r.state.status_toast = Some(format!("Saved clipboard -> {}", fname));
+                            r.state.refresh_pane(ap);
+                        }
+                        Err(e) => r.state.status_toast = Some(format!("Clipboard paste error: {}", e)),
+                    }
                 }
             }
             330 => {
@@ -2330,7 +2449,11 @@ fn show_fast_custom_context_menu(
             331 => {
                 let paths = r.state.panes[ap].active().selected_paths();
                 if !paths.is_empty() {
-                    let _ = delete_to_recycle_bin(&paths);
+                    r.state.file_ops.enqueue(FileOpCommand {
+                        kind: OpKind::DeleteRecycle,
+                        sources: paths,
+                        dest_dir: None,
+                    });
                 }
             }
             332 => {
@@ -2415,46 +2538,43 @@ fn show_fast_custom_context_menu(
     false
 }
 
-fn show_catalog_item_menu(hwnd: HWND, mx: f32, my: f32, cat_idx: usize) {
+fn show_tab_context_menu(hwnd: HWND, mx: f32, my: f32, p_idx: usize, tab_idx: usize) {
+    let is_locked = RUNTIME.with(|rt| {
+        rt.borrow()
+            .as_ref()
+            .and_then(|r| r.state.panes[p_idx].tabs.get(tab_idx))
+            .is_some_and(|t| t.locked)
+    });
     let mut pt = POINT { x: mx as i32, y: my as i32 };
     let cmd = unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
         let Ok(hmenu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(hmenu, MF_STRING, 231, w!("Add Custom Tool (.exe)..."));
-        let _ = AppendMenuW(hmenu, MF_STRING, 232, w!("Edit catalog.toml"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 251, w!("Duplicate Tab"));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            252,
+            if is_locked { w!("Unlock Tab") } else { w!("Lock Tab") },
+        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, 233, w!("Remove from Catalog"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 253, w!("Close Other Tabs"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 254, w!("Close Tab (Ctrl+W)"));
         let res = TrackPopupMenuEx(hmenu, (TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0, pt.x, pt.y, hwnd, None);
         let _ = DestroyMenu(hmenu);
         if res.as_bool() { res.0 } else { 0 }
     };
-    match cmd {
-        231 => {
-            if let Some(exe) = pick_executable_dialog(hwnd) {
-                RUNTIME.with(|rt| {
-                    if let Some(ref mut r) = *rt.borrow_mut() {
-                        r.state.add_catalog_tool(exe);
-                    }
-                });
-                invalidate(hwnd);
+    RUNTIME.with(|rt| {
+        if let Some(ref mut r) = *rt.borrow_mut() {
+            match cmd {
+                251 => r.state.duplicate_tab(p_idx, tab_idx),
+                252 => r.state.toggle_tab_lock(p_idx, tab_idx),
+                253 => r.state.close_other_tabs(p_idx, tab_idx),
+                254 => r.state.close_tab(p_idx, tab_idx),
+                _ => {}
             }
         }
-        232 => {
-            let p = RUNTIME.with(|rt| rt.borrow().as_ref().map(|r| r.state.data_dir.join("catalog.toml")));
-            if let Some(path) = p {
-                spawn_shell_open(path);
-            }
-        }
-        233 => {
-            RUNTIME.with(|rt| {
-                if let Some(ref mut r) = *rt.borrow_mut() {
-                    r.state.remove_catalog_item_at(cat_idx);
-                }
-            });
-            invalidate(hwnd);
-        }
-        _ => {}
-    }
+    });
+    invalidate(hwnd);
 }
 
 fn show_paper_item_menu(hwnd: HWND, mx: f32, my: f32, list_idx: usize) {
@@ -2710,7 +2830,6 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
     let shift = is_key_down(VK_SHIFT.0);
 
     let mut open_exe_picker = false;
-    let mut open_catalog_tool_picker = false;
     let mut open_toml_path: Option<PathBuf> = None;
     let mut open_addr_edit_req: Option<(String, bool, InputFocus)> = None;
 
@@ -2831,6 +2950,25 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
             return;
         }
 
+        // Intercept clicks while Quick Jump Modal (Ctrl+J) is open
+        if r.state.focus == InputFocus::QuickJumpModal {
+            if let Some(UiTarget::QuickJumpRow(idx)) = hit {
+                if let Some(target_dir) = r.state.quick_jump_results.get(idx).cloned() {
+                    let ap = r.state.active_pane;
+                    r.state.focus = InputFocus::List;
+                    r.state.input_buffer.clear();
+                    r.state.navigate_to(ap, target_dir, true);
+                }
+            } else if let Some(modal) = layout.quick_jump_modal {
+                if !modal.contains(mx, my) {
+                    r.state.focus = InputFocus::List;
+                    r.state.input_buffer.clear();
+                }
+            }
+            invalidate(hwnd);
+            return;
+        }
+
         // 1. Unified hit-tested controls (instant tactile press + action!)
         if let Some(tgt) = hit {
             match tgt {
@@ -2842,6 +2980,7 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
                         "up" => r.state.go_up(ap),
                         "refresh" => r.state.refresh_pane(ap),
                         "dual" => r.state.toggle_dual_pane(),
+                        "compare" => r.state.compare_panes(),
                         "view" => r.state.cycle_view_mode(),
                         "tree" => r.state.config.show_tree = !r.state.config.show_tree,
                         "preview" => {
@@ -2849,16 +2988,7 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
                             r.state.update_preview();
                         }
                         "branch" => r.state.toggle_branch_view(),
-                        "ghost" => r.state.toggle_ghost_filter(),
-                        "preset" => r.state.cycle_visual_preset(),
-                        "hoverbox" => {
-                            r.state.hover_box_enabled = !r.state.hover_box_enabled;
-                            r.state.status_toast = Some(if r.state.hover_box_enabled {
-                                "Hover Box ON".into()
-                            } else {
-                                "Hover Box OFF".into()
-                            });
-                        }
+                        "jump" => r.state.open_quick_jump(),
                         "hidden" => r.state.toggle_hidden(),
                         "newdir" => r.state.create_new_folder(),
                         "find" => {
@@ -2904,27 +3034,12 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
                     open_addr_edit_req = Some(("\\\\".into(), false, InputFocus::AddNetworkPath));
                     return;
                 }
-                UiTarget::CatalogAddTool => {
-                    open_catalog_tool_picker = true;
-                    invalidate(hwnd);
-                    return;
-                }
                 UiTarget::LeftItem(idx) => {
                     if let Some(item) = layout.left_items.get(idx) {
                         let ap = r.state.active_pane;
                         match &item.action {
                             LeftEntryAction::Navigate(p) => {
                                 r.state.navigate_to(ap, PathBuf::from(p), true);
-                            }
-                            LeftEntryAction::RunFilter(f) => {
-                                let cfg = r.state.config.clone();
-                                let ghost = r.state.ghost_filter.clone();
-                                let tab = r.state.panes[ap].active_mut();
-                                tab.live_filter = f.clone();
-                                tab.rebuild_visible(&cfg, &ghost);
-                            }
-                            LeftEntryAction::OpenApp(app) => {
-                                open_with_default_app(&PathBuf::from(app));
                             }
                             LeftEntryAction::OpenPaperTab => {
                                 r.state.open_paper_folder_tab();
@@ -2935,9 +3050,12 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
                     return;
                 }
                 UiTarget::PaneTab(p_idx, ti) => {
-                    r.state.active_pane = p_idx;
-                    r.state.panes[p_idx].active_tab = ti;
-                    r.state.update_preview();
+                    r.state.switch_tab(p_idx, ti);
+                    invalidate(hwnd);
+                    return;
+                }
+                UiTarget::PaneTabClose(p_idx, ti) => {
+                    r.state.close_tab(p_idx, ti);
                     invalidate(hwnd);
                     return;
                 }
@@ -2992,7 +3110,30 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
                     invalidate(hwnd);
                     return;
                 }
+                UiTarget::StatusPauseOp => {
+                    let was_paused = r.state.file_ops.pause_flag.load(Ordering::Relaxed);
+                    r.state.file_ops.pause_flag.store(!was_paused, Ordering::SeqCst);
+                    r.state.status_toast = Some(if !was_paused {
+                        "File operation PAUSED".into()
+                    } else {
+                        "File operation RESUMED".into()
+                    });
+                    invalidate(hwnd);
+                    return;
+                }
+                UiTarget::StatusCancelOp => {
+                    r.state.file_ops.cancel_current();
+                    r.state.status_toast = Some("Cancelling file operation...".into());
+                    invalidate(hwnd);
+                    return;
+                }
+                UiTarget::ProgressCardToggle => {
+                    r.state.toggle_progress_card();
+                    invalidate(hwnd);
+                    return;
+                }
                 UiTarget::PaletteRow(_)
+                | UiTarget::QuickJumpRow(_)
                 | UiTarget::SettingsTab(_)
                 | UiTarget::SettingsRow(_)
                 | UiTarget::SettingsDeleteTool(_)
@@ -3019,15 +3160,17 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
 
         r.state.focus = InputFocus::List;
 
-        // 2.5 Status bar click -> Pause/Resume background copy queue
+        // 2.4 Consume clicks on floating progress card body (non-modal: never leaks to files underneath!)
+        if let Some(card) = layout.progress_card {
+            if card.contains(mx, my) {
+                invalidate(hwnd);
+                return;
+            }
+        }
+
+        // 2.5 Status bar click -> Expand/Collapse floating progress card
         if layout.status_bar.contains(mx, my) && r.state.copy_progress.is_some() {
-            let was_paused = r.state.file_ops.pause_flag.load(Ordering::Relaxed);
-            r.state.file_ops.pause_flag.store(!was_paused, Ordering::Relaxed);
-            r.state.status_toast = Some(if !was_paused {
-                "Background Copy PAUSED (click to resume)".into()
-            } else {
-                "Background Copy RESUMED".into()
-            });
+            r.state.toggle_progress_card();
             invalidate(hwnd);
             return;
         }
@@ -3137,16 +3280,6 @@ fn handle_click(hwnd: HWND, mx: f32, my: f32, double: bool) {
             invalidate(hwnd);
         }
     }
-    if open_catalog_tool_picker {
-        if let Some(exe_path) = pick_executable_dialog(hwnd) {
-            RUNTIME.with(|rt| {
-                if let Some(ref mut r) = *rt.borrow_mut() {
-                    r.state.add_catalog_tool(exe_path);
-                }
-            });
-            invalidate(hwnd);
-        }
-    }
     if let Some(toml_p) = open_toml_path {
         spawn_shell_open(toml_p);
     }
@@ -3223,27 +3356,18 @@ fn apply_settings_toggle(hwnd: HWND, state: &mut AppState, key: &str) {
         "show_system" => {
             state.config.show_system = !state.config.show_system;
             let cfg = state.config.clone();
-            let ghost = state.ghost_filter.clone();
             for p in &mut state.panes {
-                p.active_mut().rebuild_visible(&cfg, &ghost);
+                p.active_mut().rebuild_visible(&cfg);
             }
         }
         "folders_first" => {
             state.config.folders_first = !state.config.folders_first;
             let cfg = state.config.clone();
-            let ghost = state.ghost_filter.clone();
             for p in &mut state.panes {
-                p.active_mut().rebuild_visible(&cfg, &ghost);
+                p.active_mut().rebuild_visible(&cfg);
             }
         }
         "color_filter" => state.color_filter.enabled = !state.color_filter.enabled,
-        "ghost_filter" => state.toggle_ghost_filter(),
-        "show_catalog_tab" => {
-            state.config.show_catalog_tab = !state.config.show_catalog_tab;
-            if !state.config.show_catalog_tab && state.left_mode == crate::app::LeftPanelMode::Catalog {
-                state.left_mode = crate::app::LeftPanelMode::Tree;
-            }
-        }
         "terminal_shell" => {
             state.config.terminal_shell = match state.config.terminal_shell {
                 crate::config::TerminalShell::Cmd => crate::config::TerminalShell::PowerShell,
@@ -3254,7 +3378,6 @@ fn apply_settings_toggle(hwnd: HWND, state: &mut AppState, key: &str) {
             state.instant_index.trigger_rebuild();
             state.status_toast = Some("Rebuilding built-in Instant Search Index...".into());
         }
-        "hover_box" => state.hover_box_enabled = !state.hover_box_enabled,
         "col_1" => state.config.visible_cols[1] = !state.config.visible_cols[1],
         "col_2" => state.config.visible_cols[2] = !state.config.visible_cols[2],
         "col_age" => state.config.col_age_visible = !state.config.col_age_visible,
@@ -3302,23 +3425,27 @@ fn run_or_prefill_palette_cmd(state: &mut AppState, cmd_txt: &str) {
 }
 
 fn hit_test_list_item(pl: &crate::ui::renderer::PaneLayout, tab: &crate::app::TabState, mx: f32, my: f32) -> Option<usize> {
-    let idx = match tab.view_mode {
-        ViewMode::Tiles | ViewMode::Thumbnails => {
-            let (cell_w, cell_h) = if tab.view_mode == ViewMode::Tiles {
-                (220.0f32, 52.0f32)
-            } else {
-                (116.0f32, 96.0f32)
-            };
-            let cols = ((pl.list_body.w - 16.0) / cell_w).floor().max(1.0) as usize;
-            let gc = ((mx - pl.list_body.x - 6.0) / cell_w).floor().max(0.0) as usize;
-            let gr = ((my - pl.list_body.y - 4.0 + tab.scroll_y) / cell_h).floor().max(0.0) as usize;
-            if gc >= cols {
-                return None;
+    let idx = if tab.is_computer_view {
+        ((my - pl.list_body.y + tab.scroll_y) / ROW_H).floor().max(0.0) as usize
+    } else {
+        match tab.view_mode {
+            ViewMode::Tiles | ViewMode::Thumbnails => {
+                let (cell_w, cell_h) = if tab.view_mode == ViewMode::Tiles {
+                    (220.0f32, 52.0f32)
+                } else {
+                    (116.0f32, 96.0f32)
+                };
+                let cols = ((pl.list_body.w - 16.0) / cell_w).floor().max(1.0) as usize;
+                let gc = ((mx - pl.list_body.x - 6.0) / cell_w).floor().max(0.0) as usize;
+                let gr = ((my - pl.list_body.y - 4.0 + tab.scroll_y) / cell_h).floor().max(0.0) as usize;
+                if gc >= cols {
+                    return None;
+                }
+                gr * cols + gc
             }
-            gr * cols + gc
-        }
-        ViewMode::Details | ViewMode::List => {
-            ((my - pl.list_body.y + tab.scroll_y) / ROW_H).floor().max(0.0) as usize
+            ViewMode::Details | ViewMode::List => {
+                ((my - pl.list_body.y + tab.scroll_y) / ROW_H).floor().max(0.0) as usize
+            }
         }
     };
     if idx < tab.visible_indices.len() {
@@ -3343,8 +3470,15 @@ fn activate_cursor_item(state: &mut AppState) {
         if tab.is_archive_view {
             return;
         }
-        tab.entry_at_visible(tab.cursor)
-            .map(|e| (e.is_dir(), e.full_path(&tab.path)))
+        if tab.is_computer_view {
+            tab.visible_indices
+                .get(tab.cursor)
+                .and_then(|&ri| tab.computer_drives.get(ri))
+                .map(|d| (true, d.root_path.clone()))
+        } else {
+            tab.entry_at_visible(tab.cursor)
+                .map(|e| (e.is_dir(), e.full_path(&tab.path)))
+        }
     };
     if let Some((is_dir, path)) = action {
         if is_dir {
@@ -3424,6 +3558,10 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     } else {
                         r.state.input_buffer.push_str(&clean);
                     }
+                    if r.state.focus == InputFocus::QuickJumpModal {
+                        r.state.quick_jump_cursor = 0;
+                        r.state.update_quick_jump_results();
+                    }
                     invalidate(hwnd);
                 }
                 return;
@@ -3432,6 +3570,44 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                 r.state.input_select_all = true;
                 invalidate(hwnd);
                 return;
+            }
+            if r.state.focus == InputFocus::QuickJumpModal {
+                let len = r.state.quick_jump_results.len();
+                if vk == VK_DOWN.0 && len > 0 {
+                    r.state.quick_jump_cursor = (r.state.quick_jump_cursor + 1) % len;
+                    invalidate(hwnd);
+                    return;
+                }
+                if vk == VK_UP.0 && len > 0 {
+                    r.state.quick_jump_cursor = (r.state.quick_jump_cursor + len - 1) % len;
+                    invalidate(hwnd);
+                    return;
+                }
+                if vk == VK_RETURN.0 {
+                    let ap = r.state.active_pane;
+                    let target = r.state.quick_jump_results
+                        .get(r.state.quick_jump_cursor.min(len.saturating_sub(1)))
+                        .cloned()
+                        .or_else(|| {
+                            let s = r.state.input_buffer.trim();
+                            if s.is_empty() {
+                                return None;
+                            }
+                            let p = PathBuf::from(s);
+                            if crate::fs::is_network_or_unc_path(&p) || p.is_dir() {
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        });
+                    r.state.focus = InputFocus::List;
+                    r.state.input_buffer.clear();
+                    if let Some(dir) = target {
+                        r.state.navigate_to(ap, dir, true);
+                    }
+                    invalidate(hwnd);
+                    return;
+                }
             }
             if r.state.focus == InputFocus::CommandPalette {
                 let q = r.state.input_buffer.to_lowercase();
@@ -3493,10 +3669,9 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     }
                     InputFocus::FilterBox => {
                         let cfg = r.state.config.clone();
-                        let ghost = r.state.ghost_filter.clone();
                         let tab = r.state.active_pane_mut().active_mut();
                         tab.live_filter = buf;
-                        tab.rebuild_visible(&cfg, &ghost);
+                        tab.rebuild_visible(&cfg);
                     }
                     InputFocus::SearchBox => {
                         let q = buf.trim();
@@ -3520,6 +3695,7 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     InputFocus::SettingsModal
                     | InputFocus::ConflictModal
                     | InputFocus::BatchRenameModal
+                    | InputFocus::QuickJumpModal
                     | InputFocus::List => {}
                 }
                 r.state.focus = InputFocus::List;
@@ -3538,13 +3714,16 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                 if r.state.focus == InputFocus::CommandPalette {
                     r.state.palette_cursor = 0;
                 }
+                if r.state.focus == InputFocus::QuickJumpModal {
+                    r.state.quick_jump_cursor = 0;
+                    r.state.update_quick_jump_results();
+                }
                 if r.state.focus == InputFocus::FilterBox {
                     let cfg = r.state.config.clone();
-                    let ghost = r.state.ghost_filter.clone();
                     let buf = r.state.input_buffer.clone();
                     let tab = r.state.active_pane_mut().active_mut();
                     tab.live_filter = buf;
-                    tab.rebuild_visible(&cfg, &ghost);
+                    tab.rebuild_visible(&cfg);
                 }
                 invalidate(hwnd);
                 return;
@@ -3569,6 +3748,12 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
             return;
         }
 
+        if ctrl && vk == VK_TAB.0 {
+            r.state.cycle_tab(ap, if shift { -1 } else { 1 });
+            invalidate(hwnd);
+            return;
+        }
+
         if ctrl {
             match vk as u8 as char {
                 '0' => r.state.apply_label_to_selection(LabelColor::None),
@@ -3586,14 +3771,13 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                         r.state.pin_current_to_quick_access();
                     }
                 }
-                'G' => r.state.toggle_ghost_filter(),
+                'J' => r.state.open_quick_jump(),
                 'K' => {
                     r.state.focus = InputFocus::CommandPalette;
                     r.state.input_buffer.clear();
                     r.state.palette_cursor = 0;
                 }
                 'P' if shift => r.state.add_selection_to_paper_folder(),
-                'S' if shift => r.state.save_current_tabset(),
                 'M' => r.state.open_batch_rename_modal(),
                 'T' => {
                     if shift {
@@ -3655,15 +3839,32 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     }
                 }
                 'V' => {
+                    let dst = r.state.panes[ap].active().path.clone();
                     if let Some((paths, is_cut)) = read_files_from_os_clipboard(hwnd) {
-                        let dst = r.state.panes[ap].active().path.clone();
                         r.state.file_ops.enqueue(FileOpCommand {
                             kind: if is_cut { OpKind::Move } else { OpKind::Copy },
                             sources: paths,
                             dest_dir: Some(dst),
                         });
-                    } else {
+                    } else if r.state.clipboard.is_some() {
                         r.state.paste_internal();
+                    } else if let Some(res) = paste_clipboard_image_or_text_to_dir(hwnd, &dst) {
+                        match res {
+                            Ok((saved, true)) => {
+                                r.state.file_ops.enqueue(FileOpCommand {
+                                    kind: OpKind::Move,
+                                    sources: vec![saved],
+                                    dest_dir: Some(dst),
+                                });
+                                r.state.status_toast = Some("Uploading pasted clipboard item...".into());
+                            }
+                            Ok((saved, false)) => {
+                                let fname = saved.file_name().and_then(|s| s.to_str()).unwrap_or("clipboard");
+                                r.state.status_toast = Some(format!("Saved clipboard as {}", fname));
+                                r.state.refresh_pane(ap);
+                            }
+                            Err(e) => r.state.status_toast = Some(e),
+                        }
                     }
                 }
                 'Z' => match r.state.undo.undo() {
@@ -3735,6 +3936,7 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     r.state.copy_or_move_to_other_pane(OpKind::Move);
                 }
             }
+            x if x == VK_F8.0 => r.state.compare_panes(),
             x if x == VK_F9.0 => {
                 r.state.focus = InputFocus::SettingsModal;
             }
@@ -3745,18 +3947,15 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                 } else {
                     let paths = r.state.panes[ap].active().selected_paths();
                     if !paths.is_empty() {
-                        if shift {
-                            r.state.file_ops.enqueue(FileOpCommand {
-                                kind: OpKind::DeletePermanent,
-                                sources: paths,
-                                dest_dir: None,
-                            });
-                        } else if let Err(e) = delete_to_recycle_bin(&paths) {
-                            r.state.status_toast = Some(e);
-                        } else {
-                            r.state.status_toast = Some(format!("Moved {} item(s) to Recycle Bin", paths.len()));
-                            r.state.refresh_pane(ap);
-                        }
+                        r.state.file_ops.enqueue(FileOpCommand {
+                            kind: if shift {
+                                OpKind::DeletePermanent
+                            } else {
+                                OpKind::DeleteRecycle
+                            },
+                            sources: paths,
+                            dest_dir: None,
+                        });
                     }
                 }
             }
@@ -3776,11 +3975,10 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
                     r.state.quick_peek = false;
                 } else {
                     let cfg = r.state.config.clone();
-                    let ghost = r.state.ghost_filter.clone();
                     let tab = r.state.panes[ap].active_mut();
                     if !tab.live_filter.is_empty() {
                         tab.live_filter.clear();
-                        tab.rebuild_visible(&cfg, &ghost);
+                        tab.rebuild_visible(&cfg);
                     }
                 }
             }
@@ -3854,13 +4052,16 @@ fn handle_char(hwnd: HWND, ch: char) {
             if r.state.focus == InputFocus::CommandPalette {
                 r.state.palette_cursor = 0;
             }
+            if r.state.focus == InputFocus::QuickJumpModal {
+                r.state.quick_jump_cursor = 0;
+                r.state.update_quick_jump_results();
+            }
             if r.state.focus == InputFocus::FilterBox {
                 let cfg = r.state.config.clone();
-                let ghost = r.state.ghost_filter.clone();
                 let buf = r.state.input_buffer.clone();
                 let tab = r.state.active_pane_mut().active_mut();
                 tab.live_filter = buf;
-                tab.rebuild_visible(&cfg, &ghost);
+                tab.rebuild_visible(&cfg);
             }
             invalidate(hwnd);
         } else {

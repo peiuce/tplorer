@@ -11,33 +11,35 @@ Single ~2.7 MB portable native executable with zero Electron/WebView2 overhead, 
 ## Key Features
 
 ### Performance & Architecture
-- **Native Win32 + Direct2D / DirectWrite**: 60fps hardware-accelerated rendering, Per-Monitor DPI v2, DWM dark titlebar.
-- **Ultra-Fast Directory Scanning**: `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`, `\\?\` long-path support, Rayon parallel natural sorting, and `ReadDirectoryChangesW` live updates.
+- **Native Win32 + Direct2D / DirectWrite (Fluent 2 UI)**: 60fps hardware-accelerated rendering, 2-row slim header, native `Segoe Fluent Icons` vector glyphs, Per-Monitor DPI v2, and DWM dark titlebar.
+- **Ultra-Fast Directory Scanning**: `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`, `\\?\` long-path support, Rayon parallel natural sorting, and debounced `ReadDirectoryChangesW` live updates.
 - **Built-in Everything-Style Instant Indexer**:
   - Auto-uses **NTFS MFT (`FSCTL_ENUM_USN_DATA`)** when running elevated, or **Rayon parallel `FindFirstFileExW`** for standard users.
   - Persistent binary cache (`data\instant_index.bin`) for instant startup search.
-  - Supports multi-token AND queries, `ext:pdf` / `*.rs`, `folder:` / `file:`, `path:`, and `!exclude`.
-- **Offline Network Drive Protection**: Non-blocking 2.5s async timeout guard prevents UI freezes on offline NAS/UNC shares.
+  - Supports multi-token AND queries, `d:*.pdf` / `ext:pdf`, `folder:` / `file:`, `path:`, and `!exclude`.
+- **Zero-Hang Network & OneDrive Defense**: Non-blocking timeouts across directory scan (2.5s), network file ops (3s pre-flight + Win32 `CancelSynchronousIo`), preview reads (400ms), and background MTA shell icon extraction.
 - **Fully Portable**: All settings and caches live under `<exe_dir>\data\` (overridable via `Startup.ini`).
 
 ### File Management & Navigation
-- **Dual Pane & Multi-Tab**: Vertical/Horizontal dual-pane split, tab locking/pinning, middle-click close, `Ctrl+Shift+T` reopen closed tab, Tabsets, and Mouse Back/Forward (`XBUTTON1`/`XBUTTON2`).
-- **Expandable Hierarchical Folder Tree**: Lazy-loaded subfolder tree (`▸`/`▾`) under Drives, Quick Access, Network (mapped + custom UNC), Recent folders, and Paper Folder virtual collections.
+- **My Computer Overview**: Fixed top sidebar view showing all local & network drives with Type, Total/Used/Free Space, inline usage bar, Full %, Cluster Size, Volume Serial, and File System.
+- **Dual Pane & Multi-Tab**: Vertical/Horizontal dual-pane split, **Dual-Pane Folder Compare (`F8`)**, tab right-click menu (`Duplicate` / `Lock` / `Close Others`), `×` close button, `Ctrl+Tab` cycling, `Ctrl+Shift+T` reopen closed tab, and `Alt+Arrows` / mouse side buttons.
+- **`zoxide`-Style Quick Folder Jump (`Ctrl+J`)**: Fuzzy jump across favorites, recent folders, and the built-in instant index.
+- **Expandable Hierarchical Folder Tree**: `My Computer`, Local Drives (`▸`/`▾`), Network (mapped + custom UNC), Quick Access, Recent folders, and Paper Folder virtual collections.
 - **Native Address Bar & Inline Rename**:
   - Clickable breadcrumbs + native Win32 `EDIT` (`Alt+D` / `Ctrl+L` / empty-space click) with full selection, caret, and IME support.
   - Native `F2` inline rename with smart stem-only selection (`F2` again toggles full name) and horizontal auto-scroll for long filenames.
-- **Full Drag & Drop**: Single & multi-item drag between panes, subfolders, tabs, breadcrumbs, left-panel nodes, Paper Folder, plus native Windows **OLE `DoDragDrop`** drag-out to external apps and `DragQueryPoint` drag-in.
-- **Dedicated Background Copy/Move Engine**: 2 MB buffered queue with pause/resume and an interactive **Smart Overwrite Conflict Dialog** (`Overwrite` / `Keep Both` / `Skip` / `Cancel` + `Apply to all`).
+- **Full Drag & Drop + Smart Clipboard Paste**: Single & multi-item drag internally + native Windows **OLE `DoDragDrop`** drag-out; `Ctrl+V` auto-saves clipboard screenshots (`.png`) or text (`.txt`) when no files are copied.
+- **Non-Hanging Background File Ops & Hybrid Progress Card**: Adaptive 2 MB local / 256 KB SMB buffered queue for Copy/Move/Delete (including Recycle Bin), interactive **Smart Overwrite Conflict Dialog**, and a non-modal bottom-right floating progress card with Pause/Resume & instant kernel-level Cancel.
 - **Multi-Level Undo / Redo**: `Ctrl+Z` / `Ctrl+Y` for renames, folder creations, and batch operations.
 
 ### Preview & Power Tools
 - **Selectable Preview Panel & Spacebar Quick Peek**:
-  - Images (WIC GPU), **PDF Page 1** (native `Windows.Data.Pdf`), Video/Office/SVG thumbnails (`IShellItemImageFactory`), Markdown/HTML (`W` opens Web View), Source Code/Text, and optional Hex Dump.
+  - Images (WIC GPU), **PDF Page 1** (native async `Windows.Data.Pdf`), Video/Office/SVG thumbnails (`IShellItemImageFactory`), Markdown/HTML (`W` opens Web View), Text/Code (UTF-8, UTF-16 LE/BE, and Windows CP949/ANSI), and optional Hex Dump.
   - Native read-only multiline text selection & copy for preview text, metadata, and SHA-256 / MD5 hashes.
 - **Batch Rename Modal (`Ctrl+M`)**: Live `Before → After` preview with tokens (`<name>`, `<num:3>`, `<ext>`) and regex find/replace.
 - **ZIP Virtual Folder & Extract/Compress**: Instant Central Directory ZIP browsing + `Extract ZIP Here` and `Compress to ZIP`.
 - **0ms Custom Right-Click Menu**: Instant zero-DLL menu (customizable in `F9` Settings with custom `.exe` apps); hold `Shift` or `Ctrl` + Right-Click anytime for the full Windows Shell `IContextMenu`.
-- **More**: OneCommander-style Age Badge column, Folder Sizes with inline bars, Duplicate Finder (Size → 4KB → SHA-256), Content Grep (`memchr` + `rayon`), Color Labels (`Ctrl+1..6`), and Command Palette (`Ctrl+K`).
+- **More**: Soft pill Age Badge column, Folder Sizes with inline bars, Duplicate Finder (Size → 4KB → SHA-256), Content Grep (`memchr` + `rayon`), Color Labels (`Ctrl+1..6`), and Command Palette (`Ctrl+K`).
 
 ---
 
@@ -46,8 +48,12 @@ Single ~2.7 MB portable native executable with zero Electron/WebView2 overhead, 
 | Shortcut | Action |
 | :--- | :--- |
 | `Alt+D` / `Ctrl+L` | Focus Address Bar (select all) |
+| `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / Forward / Go Up (to My Computer from drive root) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle Tabs Forward / Backward |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New Tab / Close Tab / Reopen Closed Tab |
+| `Ctrl+J` | Instant Fuzzy Folder Jump (`zoxide`-style) |
 | `Ctrl+F` / `Ctrl+Shift+F` | Live Filter Box / Built-in Instant Global Search |
+| `F8` | Dual-Pane Folder Compare |
 | `Space` | Expanded Quick Peek Preview (Images, PDF, Text/Code) |
 | `F2` | Native Inline Rename (`F2` again toggles stem/full name) |
 | `Ctrl+M` | Batch Rename Live Preview Modal |

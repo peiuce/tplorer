@@ -9,7 +9,6 @@ pub enum UndoRecord {
     CreateDir { path: PathBuf },
     CreateFile { path: PathBuf },
     Move { pairs: Vec<(PathBuf, PathBuf)> },
-    Copy { created: Vec<PathBuf> },
 }
 
 pub struct UndoStack {
@@ -56,16 +55,6 @@ impl UndoStack {
                 }
                 format!("Undo Move ({} items)", pairs.len())
             }
-            UndoRecord::Copy { created } => {
-                for p in created.iter().rev() {
-                    if p.is_dir() {
-                        let _ = fs::remove_dir_all(p);
-                    } else {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-                format!("Undo Copy ({} items)", created.len())
-            }
         };
         self.redo.push(rec);
         Ok(Some(desc))
@@ -94,7 +83,6 @@ impl UndoStack {
                 }
                 format!("Redo Move ({} items)", pairs.len())
             }
-            UndoRecord::Copy { .. } => "Redo Copy (re-copy not cached)".to_string(),
         };
         self.undo.push(rec);
         Ok(Some(desc))

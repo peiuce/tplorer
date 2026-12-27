@@ -1,12 +1,11 @@
-use crate::fs::{FileEntry, format_filetime, format_size};
 use crate::fs::scanner::scan_directory_sync;
+use crate::fs::{FileEntry, format_filetime, format_size};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Stage 2 (2.22): Parallel recursive folder size calculator.
+/// Parallel recursive folder size calculator.
 pub fn compute_folder_sizes(parent: &Path, folder_names: &[String]) -> HashMap<String, u64> {
     folder_names
         .par_iter()
@@ -36,7 +35,7 @@ fn dir_size_recursive(root: &Path) -> u64 {
     total
 }
 
-/// Stage 2 (2.23): Export Directory Report (TXT / CSV / HTML).
+/// Export Directory Report (TXT / CSV / HTML).
 pub fn export_directory_report(
     dir: &Path,
     entries: &[FileEntry],
@@ -102,7 +101,7 @@ pub fn export_directory_report(
     Ok(out_path)
 }
 
-/// Stage 2 (2.23): Copy empty folder structure without copying any files.
+/// Copy empty folder structure without copying any files.
 pub fn copy_folder_structure(src_root: &Path, dst_root: &Path) -> Result<usize, String> {
     let mut created = 0usize;
     let mut stack = vec![src_root.to_path_buf()];
@@ -125,95 +124,7 @@ pub fn copy_folder_structure(src_root: &Path, dst_root: &Path) -> Result<usize, 
     Ok(created)
 }
 
-/// Stage 2 (2.25): Secure file shred (3-pass overwrite + delete).
-pub fn secure_shred_file(path: &Path) -> Result<(), String> {
-    if path.is_dir() {
-        return Err("Shred supports files only".into());
-    }
-    let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
-    let chunk = [0x00u8; 64 * 1024];
-    let ones = [0xFFu8; 64 * 1024];
-    let alt = [0xA5u8; 64 * 1024];
-
-    for pass_buf in [&ones, &alt, &chunk] {
-        let mut f = OpenOptions::new().write(true).open(path).map_err(|e| e.to_string())?;
-        let mut rem = len;
-        while rem > 0 {
-            let n = (rem as usize).min(pass_buf.len());
-            f.write_all(&pass_buf[..n]).map_err(|e| e.to_string())?;
-            rem -= n as u64;
-        }
-        let _ = f.sync_all();
-    }
-    fs::remove_file(path).map_err(|e| e.to_string())
-}
-
-/// Stage 2 (2.25): Split a large file into `<name>.part001`, `<name>.part002`, ... chunks.
-pub fn split_file(path: &Path, chunk_mb: u64) -> Result<usize, String> {
-    use std::io::Read;
-    if path.is_dir() {
-        return Err("Split supports files only".into());
-    }
-    let chunk_bytes = chunk_mb.max(1) * 1024 * 1024;
-    let mut reader = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut part = 1usize;
-
-    loop {
-        let mut written = 0u64;
-        let part_path = PathBuf::from(format!("{}.part{:03}", path.display(), part));
-        let mut writer: Option<fs::File> = None;
-
-        while written < chunk_bytes {
-            let want = (buf.len() as u64).min(chunk_bytes - written) as usize;
-            let n = reader.read(&mut buf[..want]).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            if writer.is_none() {
-                writer = Some(fs::File::create(&part_path).map_err(|e| e.to_string())?);
-            }
-            writer.as_mut().unwrap().write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            written += n as u64;
-        }
-        if written == 0 {
-            break;
-        }
-        part += 1;
-    }
-    Ok(part.saturating_sub(1))
-}
-
-/// Stage 2 (2.25): Join `.part001`..`.partNNN` back into the original file.
-pub fn join_split_files(first_part: &Path) -> Result<PathBuf, String> {
-    use std::io::Read;
-    let s = first_part.to_string_lossy();
-    let base = s
-        .strip_suffix(".part001")
-        .ok_or_else(|| "Select the .part001 file to join".to_string())?;
-    let out_path = PathBuf::from(base);
-    let mut writer = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut idx = 1usize;
-    loop {
-        let cand = PathBuf::from(format!("{}.part{:03}", base, idx));
-        if !cand.exists() {
-            break;
-        }
-        let mut reader = fs::File::open(&cand).map_err(|e| e.to_string())?;
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        }
-        idx += 1;
-    }
-    Ok(out_path)
-}
-
-/// Stage 2 (2.25): Toggle read-only attribute on a file.
+/// Toggle read-only attribute on a file.
 pub fn toggle_readonly(path: &Path) -> Result<bool, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     let mut perms = meta.permissions();

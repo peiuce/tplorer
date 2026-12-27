@@ -46,7 +46,6 @@ struct MftEnumDataV0 {
 pub struct IndexedEntry {
     pub full_path: String,
     pub path_lower: String,
-    pub name_offset: u32,
     pub is_dir: bool,
     pub size: u64,
     pub modified: u64,
@@ -54,15 +53,10 @@ pub struct IndexedEntry {
 
 impl IndexedEntry {
     pub fn new(full_path: String, is_dir: bool, size: u64, modified: u64) -> Self {
-        let name_offset = full_path
-            .rfind('\\')
-            .map(|i| (i + 1) as u32)
-            .unwrap_or(0);
         let path_lower = full_path.to_lowercase();
         Self {
             full_path,
             path_lower,
-            name_offset,
             is_dir,
             size,
             modified,
@@ -71,14 +65,18 @@ impl IndexedEntry {
 
     #[inline]
     pub fn name_lower(&self) -> &str {
-        let off = (self.name_offset as usize).min(self.path_lower.len());
-        &self.path_lower[off..]
+        match self.path_lower.rfind('\\') {
+            Some(i) => &self.path_lower[i + 1..],
+            None => &self.path_lower,
+        }
     }
 
     #[inline]
     pub fn name(&self) -> &str {
-        let off = (self.name_offset as usize).min(self.full_path.len());
-        &self.full_path[off..]
+        match self.full_path.rfind('\\') {
+            Some(i) => &self.full_path[i + 1..],
+            None => &self.full_path,
+        }
     }
 }
 
@@ -222,16 +220,128 @@ impl InstantIndex {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         (out, ms)
     }
+
+    /// Ultra-fast folder-only fuzzy search for `Ctrl+J` (zoxide-style instant directory jump!).
+    /// Non-blocking (`try_read`), panic-proof, and top-K bounded so it never freezes the UI thread.
+    pub fn query_folders(&self, raw_query: &str, max_results: usize) -> Vec<PathBuf> {
+        let tokens: Vec<String> = raw_query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Ok(guard) = self.entries.try_read() else {
+            return Vec::new();
+        };
+        if guard.is_empty() || tokens.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let last = tokens.last().map(|s| s.as_str()).unwrap_or("");
+        let mut top: Vec<(i32, &str)> = if guard.len() > 40_000 {
+            guard
+                .par_iter()
+                .filter_map(|e| score_folder_entry(e, &tokens, last))
+                .fold(
+                    || Vec::with_capacity(max_results + 1),
+                    |mut acc: Vec<(i32, &str)>, item| {
+                        insert_top_k(&mut acc, item, max_results);
+                        acc
+                    },
+                )
+                .reduce(
+                    || Vec::with_capacity(max_results + 1),
+                    |mut a, b| {
+                        for item in b {
+                            insert_top_k(&mut a, item, max_results);
+                        }
+                        a
+                    },
+                )
+        } else {
+            let mut acc = Vec::with_capacity(max_results + 1);
+            for e in guard.iter() {
+                if let Some(item) = score_folder_entry(e, &tokens, last) {
+                    insert_top_k(&mut acc, item, max_results);
+                }
+            }
+            acc
+        };
+
+        top.sort_by(|a, b| b.0.cmp(&a.0));
+        top.into_iter().map(|(_, p)| PathBuf::from(p)).collect()
+    }
+}
+
+#[inline]
+fn score_folder_entry<'a>(e: &'a IndexedEntry, tokens: &[String], last: &str) -> Option<(i32, &'a str)> {
+    if !e.is_dir {
+        return None;
+    }
+    if !tokens.iter().all(|t| e.path_lower.contains(t.as_str())) {
+        return None;
+    }
+    let nl = e.name_lower();
+    let mut score = -(e.full_path.len() as i32);
+    if nl == last {
+        score += 500;
+    } else if nl.starts_with(last) {
+        score += 250;
+    } else if nl.contains(last) {
+        score += 120;
+    }
+    Some((score, e.full_path.as_str()))
+}
+
+#[inline]
+fn insert_top_k<'a>(acc: &mut Vec<(i32, &'a str)>, item: (i32, &'a str), k: usize) {
+    if acc.len() < k {
+        acc.push(item);
+        return;
+    }
+    if let Some((min_idx, &(min_score, _))) = acc.iter().enumerate().min_by_key(|(_, x)| x.0) {
+        if item.0 > min_score {
+            acc[min_idx] = item;
+        }
+    }
 }
 
 #[derive(Debug)]
 enum QueryToken {
     NameContains(String),
     PathContains(String),
+    PathPrefix(String),
+    NameWildcard(Vec<String>, bool, bool), // (parts, anchor_start, anchor_end)
     Ext(String),
     Exclude(String),
     OnlyDir,
     OnlyFile,
+}
+
+fn push_name_or_wildcard(s: &str, out: &mut Vec<QueryToken>) {
+    if s.is_empty() || s == "*" {
+        return;
+    }
+    if let Some(ext) = s.strip_prefix("*.") {
+        if !ext.is_empty() && !ext.contains('*') && !ext.contains('\\') {
+            out.push(QueryToken::Ext(ext.to_string()));
+            return;
+        }
+    }
+    if s.contains('*') {
+        let anchor_start = !s.starts_with('*');
+        let anchor_end = !s.ends_with('*');
+        let parts: Vec<String> = s
+            .split('*')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect();
+        if !parts.is_empty() {
+            out.push(QueryToken::NameWildcard(parts, anchor_start, anchor_end));
+        }
+    } else if s.contains('\\') || s.contains(':') {
+        out.push(QueryToken::PathContains(s.to_string()));
+    } else {
+        out.push(QueryToken::NameContains(s.to_string()));
+    }
 }
 
 fn parse_query_tokens(raw: &str) -> Vec<QueryToken> {
@@ -246,12 +356,6 @@ fn parse_query_tokens(raw: &str) -> Vec<QueryToken> {
             if !ext.is_empty() {
                 out.push(QueryToken::Ext(ext.trim_start_matches('.').to_string()));
             }
-        } else if let Some(ext) = low.strip_prefix("*.") {
-            if !ext.is_empty() && !ext.contains('*') {
-                out.push(QueryToken::Ext(ext.to_string()));
-            } else {
-                out.push(QueryToken::NameContains(ext.replace('*', "")));
-            }
         } else if let Some(p) = low.strip_prefix("path:") {
             if !p.is_empty() {
                 out.push(QueryToken::PathContains(p.to_string()));
@@ -261,17 +365,51 @@ fn parse_query_tokens(raw: &str) -> Vec<QueryToken> {
                 out.push(QueryToken::Exclude(neg.to_string()));
             }
         } else {
-            let cleaned = low.replace('*', "");
-            if !cleaned.is_empty() {
-                if cleaned.contains('\\') || cleaned.contains(':') {
-                    out.push(QueryToken::PathContains(cleaned));
+            // Support Windows drive-prefixed queries like `d:*.pdf`, `d:\books\*.pdf`, `d:`!
+            let bytes = low.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                let drv_prefix = format!("{}:\\", bytes[0] as char);
+                let rest = low[2..].trim_start_matches('\\');
+                if rest.is_empty() {
+                    out.push(QueryToken::PathPrefix(drv_prefix));
+                } else if let Some(last_slash) = rest.rfind('\\') {
+                    let dir_part = format!("{}{}\\", drv_prefix, &rest[..last_slash]);
+                    out.push(QueryToken::PathPrefix(dir_part));
+                    let file_part = &rest[last_slash + 1..];
+                    push_name_or_wildcard(file_part, &mut out);
                 } else {
-                    out.push(QueryToken::NameContains(cleaned));
+                    out.push(QueryToken::PathPrefix(drv_prefix));
+                    push_name_or_wildcard(rest, &mut out);
                 }
+            } else {
+                push_name_or_wildcard(&low, &mut out);
             }
         }
     }
     out
+}
+
+#[inline]
+fn matches_wildcard(text: &str, parts: &[String], anchor_start: bool, anchor_end: bool) -> bool {
+    let mut pos = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 && anchor_start {
+            if !text.starts_with(part.as_str()) {
+                return false;
+            }
+            pos = part.len();
+        } else if i + 1 == parts.len() && anchor_end {
+            return text[pos..].ends_with(part.as_str());
+        } else if let Some(found) = text[pos..].find(part.as_str()) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    if anchor_end && parts.len() == 1 && anchor_start {
+        return text == parts[0].as_str();
+    }
+    true
 }
 
 #[inline]
@@ -310,6 +448,16 @@ fn entry_matches(e: &IndexedEntry, tokens: &[QueryToken], scope_lower: Option<&s
             }
             QueryToken::PathContains(sub) => {
                 if !e.path_lower.contains(sub.as_str()) {
+                    return false;
+                }
+            }
+            QueryToken::PathPrefix(pref) => {
+                if !e.path_lower.starts_with(pref.as_str()) {
+                    return false;
+                }
+            }
+            QueryToken::NameWildcard(parts, a_start, a_end) => {
+                if !matches_wildcard(name, parts, *a_start, *a_end) {
                     return false;
                 }
             }
@@ -668,5 +816,20 @@ mod tests {
         let t4 = parse_query_tokens("main !target");
         assert!(entry_matches(&entries[0], &t4, Some("d:\\myproj\\")));
         assert!(!entry_matches(&entries[3], &t4, Some("d:\\myproj\\")));
+
+        // Drive-prefixed wildcard & folder queries: d:*.pdf, c:*.pdf, d:\myproj\*.rs, report*2026*.pdf
+        let t5 = parse_query_tokens("c:*.pdf");
+        assert!(entry_matches(&entries[3], &t5, None));
+        assert!(!entry_matches(&entries[0], &t5, None));
+
+        let t6 = parse_query_tokens("d:*.pdf");
+        assert!(!entry_matches(&entries[3], &t6, None));
+
+        let t7 = parse_query_tokens("d:\\myproj\\tplorer\\src\\*.rs");
+        assert!(entry_matches(&entries[0], &t7, None));
+        assert!(!entry_matches(&entries[1], &t7, None));
+
+        let t8 = parse_query_tokens("report*2026.pdf");
+        assert!(entry_matches(&entries[3], &t8, None));
     }
 }

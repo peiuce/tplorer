@@ -1,7 +1,9 @@
 use crate::app::{AppState, InputFocus, LeftPanelMode, SettingsTab, UiTarget};
 use crate::config::{ColorRgba, PaneLayoutMode, SortColumn, SortDirection, ThemeMode, ViewMode};
-use crate::fs::{current_filetime_u64, format_age_badge, format_filetime, format_size};
-use crate::power::catalog::CatalogAction;
+use crate::fs::{
+    MY_COMPUTER_URI, current_filetime_u64, format_age_badge, format_cluster_size, format_filetime,
+    format_gb_exact, format_size,
+};
 use crate::shell::IconCache;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -24,11 +26,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{PCWSTR, w};
 
-pub const TOOLBAR_H: f32 = 40.0;
-pub const ADDRESS_H: f32 = 34.0;
+pub const TOOLBAR_H: f32 = 38.0; // Row 1: Unified Navigation + Breadcrumb Address Bar + Filter/Search
+pub const ADDRESS_H: f32 = 34.0; // Row 2: Slim Grouped Action Toolbar
 pub const TABBAR_H: f32 = 32.0;
 pub const HEADER_H: f32 = 26.0;
-pub const ROW_H: f32 = 26.0;
+pub const ROW_H: f32 = 28.0; // Modern Compact (28px)
 pub const LEFT_ROW_H: f32 = 28.0;
 pub const STATUS_H: f32 = 26.0;
 
@@ -70,9 +72,19 @@ pub struct RenderOverlayRects {
 #[derive(Debug, Clone)]
 pub enum LeftEntryAction {
     Navigate(String),
-    RunFilter(String),
-    OpenApp(String),
     OpenPaperTab,
+}
+
+#[derive(Debug, Clone)]
+pub enum LeftItemKind {
+    MyComputer,
+    LocalDrive,
+    SubFolder,
+    NetworkDrive(String),
+    NetworkCustom(String),
+    QuickAccess(usize, String),
+    Recent,
+    Paper,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +92,7 @@ pub struct LeftEntryItem {
     pub rect: RectF,
     pub label: String,
     pub icon: &'static str,
+    pub kind: LeftItemKind,
     pub match_path: Option<String>,
     pub action: LeftEntryAction,
     pub indent: u8,
@@ -98,7 +111,6 @@ pub struct PaneLayout {
 
 #[derive(Debug, Clone)]
 pub struct UiLayout {
-    pub toolbar: RectF,
     pub address_bar: RectF,
     pub breadcrumbs: Vec<(RectF, String, PathBuf)>,
     pub filter_box: RectF,
@@ -108,11 +120,11 @@ pub struct UiLayout {
     pub left_items: Vec<LeftEntryItem>,
     pub quick_access_add_btn: Option<RectF>,
     pub network_add_btn: Option<RectF>,
-    pub catalog_add_tool_btn: Option<RectF>,
     pub preview_panel: Option<RectF>,
     pub panes: Vec<PaneLayout>,
     pub status_bar: RectF,
     pub toolbar_buttons: Vec<(RectF, &'static str, &'static str)>,
+    pub toolbar_dividers: Vec<f32>,
     pub palette_modal: Option<RectF>,
     pub palette_rows: Vec<(RectF, &'static str, &'static str)>,
     pub settings_modal: Option<RectF>,
@@ -126,77 +138,135 @@ pub struct UiLayout {
     pub batch_rename_modal: Option<RectF>,
     pub batch_rename_fields: Vec<(RectF, usize, &'static str)>,
     pub batch_rename_btns: Vec<(RectF, &'static str, &'static str)>,
+    pub quick_jump_modal: Option<RectF>,
+    pub quick_jump_rows: Vec<(RectF, String, String)>,
+    pub status_toggle_btn: Option<RectF>,
+    pub status_pause_btn: Option<RectF>,
+    pub status_cancel_btn: Option<RectF>,
+    pub progress_card: Option<RectF>,
+    pub progress_card_min_btn: Option<RectF>,
+    pub progress_card_pause_btn: Option<RectF>,
+    pub progress_card_cancel_btn: Option<RectF>,
 }
 
 pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
-    let toolbar = RectF::new(0.0, 0.0, width, TOOLBAR_H);
+    // 2-Row Slim Fluent 2 Header:
+    // Row 1 (y = 0..38): Navigation Icons + Breadcrumb Address Bar + Filter/Search
+    // Row 2 (y = 38..72): Clean Grouped Action Toolbar + Right-aligned Utilities
+    let mut toolbar_buttons: Vec<(RectF, &'static str, &'static str)> = Vec::with_capacity(18);
+    let mut toolbar_dividers: Vec<f32> = Vec::with_capacity(4);
 
-    let btn_specs: &[(&str, &str, f32)] = &[
-        ("back", "◀", 32.0),
-        ("fwd", "▶", 32.0),
-        ("up", "▲", 32.0),
-        ("refresh", "↻", 32.0),
-        ("dual", "Dual", 46.0),
-        ("view", "View", 46.0),
-        ("tree", "Side", 44.0),
-        ("preview", "Prev", 46.0),
-        ("hidden", "Hid", 38.0),
-        ("newdir", "+Dir", 44.0),
-        ("find", "Find", 44.0),
-        ("rename", "Rename", 58.0),
-        ("sizes", "Sizes", 48.0),
-        ("hash", "SHA", 44.0),
-        ("cmd", "Cmd", 44.0),
-        ("cfg", "Cfg", 42.0),
-        ("theme", "Theme", 54.0),
-    ];
-    let mut toolbar_buttons = Vec::with_capacity(btn_specs.len());
-    let mut bx = 8.0;
-    for &(id, label, bw) in btn_specs {
-        if bx + bw > width - 8.0 {
-            break;
-        }
-        toolbar_buttons.push((RectF::new(bx, 6.0, bw, TOOLBAR_H - 12.0), id, label));
-        bx += bw + 5.0;
+    // Row 1 Left: Navigation icon buttons (28x28)
+    let nav_ids = ["back", "fwd", "up", "refresh"];
+    let mut nx = 8.0;
+    for &id in &nav_ids {
+        toolbar_buttons.push((RectF::new(nx, 5.0, 28.0, 28.0), id, ""));
+        nx += 30.0;
     }
 
-    let filter_w = 250.0f32.min((width * 0.28).max(120.0));
-    let address_bar = RectF::new(
-        8.0,
-        TOOLBAR_H + 4.0,
-        (width - filter_w - 24.0).max(120.0),
-        ADDRESS_H - 8.0,
-    );
-
-    // Clickable Breadcrumb segments (1.9)
-    let mut breadcrumbs = Vec::new();
-    let cur_path_str = state.active_pane_ref().active().path.to_string_lossy().into_owned();
-    let mut bc_x = address_bar.x + 6.0;
-    let mut acc = PathBuf::new();
-    for comp in std::path::Path::new(&cur_path_str).components() {
-        acc.push(comp.as_os_str());
-        let seg = comp.as_os_str().to_string_lossy().into_owned();
-        if seg == "\\" {
-            continue;
-        }
-        let target_p = crate::app::normalize_dir_path(acc.clone());
-        let seg_w = (seg.chars().count() as f32 * 8.2 + 18.0).clamp(32.0, 180.0);
-        if bc_x + seg_w > address_bar.x + address_bar.w - 16.0 {
-            break;
-        }
-        breadcrumbs.push((
-            RectF::new(bc_x, address_bar.y + 2.0, seg_w, address_bar.h - 4.0),
-            seg,
-            target_p,
-        ));
-        bc_x += seg_w + 10.0;
-    }
+    // Row 1 Right: Search / Filter Box
+    let filter_w = 295.0f32.min((width * 0.32).max(150.0));
     let filter_box = RectF::new(
-        width - filter_w - 8.0,
-        TOOLBAR_H + 4.0,
+        (width - filter_w - 10.0).max(nx + 130.0),
+        6.0,
         filter_w,
-        ADDRESS_H - 8.0,
+        26.0,
     );
+
+    // Row 1 Center: Breadcrumb Address Bar
+    let addr_x = nx + 6.0;
+    let address_bar = RectF::new(
+        addr_x,
+        6.0,
+        (filter_box.x - addr_x - 8.0).max(110.0),
+        26.0,
+    );
+
+    // Clickable Breadcrumb segments (padded +24px on left for Fluent folder/PC glyph)
+    let mut breadcrumbs = Vec::new();
+    if state.active_pane_ref().active().is_computer_view {
+        breadcrumbs.push((
+            RectF::new(address_bar.x + 26.0, address_bar.y + 2.0, 110.0, address_bar.h - 4.0),
+            "My Computer".to_string(),
+            PathBuf::from(MY_COMPUTER_URI),
+        ));
+    } else {
+        let cur_path_str = state.active_pane_ref().active().path.to_string_lossy().into_owned();
+        let mut bc_x = address_bar.x + 26.0;
+        let mut acc = PathBuf::new();
+        for comp in std::path::Path::new(&cur_path_str).components() {
+            acc.push(comp.as_os_str());
+            let seg = comp.as_os_str().to_string_lossy().into_owned();
+            if seg == "\\" {
+                continue;
+            }
+            let target_p = crate::app::normalize_dir_path(acc.clone());
+            let seg_w = (seg.chars().count() as f32 * 7.8 + 16.0).clamp(30.0, 176.0);
+            if bc_x + seg_w > address_bar.x + address_bar.w - 12.0 {
+                break;
+            }
+            breadcrumbs.push((
+                RectF::new(bc_x, address_bar.y + 2.0, seg_w, address_bar.h - 4.0),
+                seg,
+                target_p,
+            ));
+            bc_x += seg_w + 10.0;
+        }
+    }
+
+    // Row 2: Slim Grouped Action Toolbar (y = TOOLBAR_H..TOOLBAR_H+ADDRESS_H)
+    let row2_y = TOOLBAR_H + 5.0;
+    let row2_h = 24.0;
+    let right_utils: [&'static str; 3] = ["cmd", "theme", "cfg"];
+    let util_w = 28.0;
+    let utils_total_w = right_utils.len() as f32 * (util_w + 3.0) + 12.0;
+    let max_left_x = (width - utils_total_w).max(120.0);
+
+    let mut groups: Vec<Vec<(&'static str, &'static str, f32)>> = vec![
+        vec![("newdir", "New", 58.0), ("rename", "Rename", 76.0)],
+        {
+            let mut g = vec![("dual", "Dual", 58.0)];
+            if state.config.pane_layout != PaneLayoutMode::Single {
+                g.push(("compare", "Compare", 82.0));
+            }
+            g.extend_from_slice(&[
+                ("view", "View", 60.0),
+                ("tree", "Sidebar", 74.0),
+                ("preview", "Preview", 74.0),
+            ]);
+            g
+        },
+        vec![
+            ("jump", "Jump", 62.0),
+            ("find", "Find", 58.0),
+            ("hidden", "Hidden", 72.0),
+        ],
+    ];
+
+    let mut bx = 10.0;
+    for (gi, grp) in groups.drain(..).enumerate() {
+        if gi > 0 && bx + 12.0 < max_left_x {
+            toolbar_dividers.push(bx + 3.0);
+            bx += 11.0;
+        }
+        for (id, label, bw) in grp {
+            if bx + bw > max_left_x {
+                break;
+            }
+            toolbar_buttons.push((RectF::new(bx, row2_y, bw, row2_h), id, label));
+            bx += bw + 4.0;
+        }
+    }
+
+    // Row 2 Far Right: Icon-only utilities (Cmd, Theme, Settings)
+    let mut rx = width - 10.0;
+    for &id in right_utils.iter().rev() {
+        rx -= util_w;
+        if rx > 10.0 {
+            toolbar_buttons.push((RectF::new(rx, row2_y, util_w, row2_h), id, ""));
+        }
+        rx -= 4.0;
+    }
 
     let body_top = TOOLBAR_H + ADDRESS_H;
     let body_h = (height - body_top - STATUS_H).max(60.0);
@@ -209,7 +279,6 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
     let mut left_items = Vec::new();
     let mut quick_access_add_btn = None;
     let mut network_add_btn = None;
-    let mut catalog_add_tool_btn = None;
 
     let tree_panel = if state.config.show_tree && width > 460.0 {
         let tw = state.config.tree_width.clamp(150.0, (width * 0.45).max(180.0));
@@ -217,13 +286,9 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
         center_w -= tw;
         let tr = RectF::new(0.0, body_top, tw, body_h);
 
-        // Simplified Left Panel tabs: Tree | Paper (+ optional Cat when enabled in Settings F9)
-        let mut modes: Vec<(LeftPanelMode, &'static str)> = vec![(LeftPanelMode::Tree, "Tree")];
-        if state.config.show_catalog_tab {
-            modes.push((LeftPanelMode::Catalog, "Cat"));
-        }
-        modes.push((LeftPanelMode::Paper, "Paper"));
-        let tab_w = (tw - 14.0) / modes.len() as f32;
+        // Clean 2-tab Left Panel switcher: Tree | Paper
+        let modes = [(LeftPanelMode::Tree, "Tree"), (LeftPanelMode::Paper, "Paper")];
+        let tab_w = (tw - 14.0) / 2.0;
         for (i, &(m, lbl)) in modes.iter().enumerate() {
             left_mode_tabs.push((
                 RectF::new(6.0 + i as f32 * (tab_w + 1.5), body_top + 6.0, tab_w - 2.0, 26.0),
@@ -275,7 +340,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                 out.push(LeftEntryItem {
                     rect: RectF::new(6.0, *ty, tw - 14.0, LEFT_ROW_H - 2.0),
                     label: lbl,
-                    icon: "📁",
+                    icon: "folder",
+                    kind: LeftItemKind::SubFolder,
                     match_path: Some(ck),
                     action: LeftEntryAction::Navigate(s.clone()),
                     indent: depth,
@@ -290,70 +356,58 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
             }
         }
 
-        let effective_mode = if state.left_mode == LeftPanelMode::MiniTree
-            || (state.left_mode == LeftPanelMode::Catalog && !state.config.show_catalog_tab)
-        {
-            LeftPanelMode::Tree
-        } else {
-            state.left_mode
-        };
-
-        match effective_mode {
+        match state.left_mode {
             LeftPanelMode::Tree => {
-                left_headers.push((RectF::new(12.0, ty, tw - 44.0, 20.0), "QUICK ACCESS".into()));
-                quick_access_add_btn = Some(RectF::new(tw - 30.0, ty - 1.0, 22.0, 20.0));
-                ty += 22.0;
-                for fav in &state.config.favorites {
-                    if ty + LEFT_ROW_H > max_y {
-                        break;
-                    }
-                    let lbl = std::path::Path::new(fav)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(fav)
-                        .to_string();
+                // 1. Fixed, non-removable top item: My Computer
+                if ty + LEFT_ROW_H <= max_y {
                     left_items.push(LeftEntryItem {
                         rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
-                        label: lbl,
-                        icon: "★",
-                        match_path: Some(fav.to_lowercase()),
-                        action: LeftEntryAction::Navigate(fav.clone()),
+                        label: "My Computer".into(),
+                        icon: "computer",
+                        kind: LeftItemKind::MyComputer,
+                        match_path: Some(MY_COMPUTER_URI.to_string()),
+                        action: LeftEntryAction::Navigate(MY_COMPUTER_URI.to_string()),
                         indent: 0,
                         toggle_rect: None,
                         expand_path: None,
                         is_expanded: false,
                     });
-                    ty += LEFT_ROW_H;
+                    ty += LEFT_ROW_H + 6.0;
                 }
-                ty += 8.0;
-                left_headers.push((RectF::new(12.0, ty, tw - 20.0, 20.0), "LOCAL DRIVES".into()));
-                ty += 22.0;
-                for drv in &state.drives {
-                    if ty + LEFT_ROW_H > max_y {
-                        break;
+
+                // 2. LOCAL DRIVES (expandable tree)
+                if ty + 22.0 <= max_y {
+                    left_headers.push((RectF::new(12.0, ty, tw - 20.0, 20.0), "LOCAL DRIVES".into()));
+                    ty += 22.0;
+                    for drv in &state.drives {
+                        if ty + LEFT_ROW_H > max_y {
+                            break;
+                        }
+                        let dk = crate::app::normalize_dir_path(PathBuf::from(drv))
+                            .to_string_lossy()
+                            .to_lowercase();
+                        let exp = state.tree_expanded.contains(&dk);
+                        left_items.push(LeftEntryItem {
+                            rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
+                            label: drv.clone(),
+                            icon: "drive",
+                            kind: LeftItemKind::LocalDrive,
+                            match_path: Some(dk),
+                            action: LeftEntryAction::Navigate(drv.clone()),
+                            indent: 0,
+                            toggle_rect: Some(RectF::new(8.0, ty + 4.0, 16.0, LEFT_ROW_H - 10.0)),
+                            expand_path: Some(drv.clone()),
+                            is_expanded: exp,
+                        });
+                        ty += LEFT_ROW_H;
+                        if exp {
+                            push_tree_children(drv, 1, tw, &mut ty, max_y, state, &mut left_items);
+                        }
                     }
-                    let dk = crate::app::normalize_dir_path(PathBuf::from(drv))
-                        .to_string_lossy()
-                        .to_lowercase();
-                    let exp = state.tree_expanded.contains(&dk);
-                    left_items.push(LeftEntryItem {
-                        rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
-                        label: drv.clone(),
-                        icon: "💾",
-                        match_path: Some(dk),
-                        action: LeftEntryAction::Navigate(drv.clone()),
-                        indent: 0,
-                        toggle_rect: Some(RectF::new(8.0, ty + 4.0, 16.0, LEFT_ROW_H - 10.0)),
-                        expand_path: Some(drv.clone()),
-                        is_expanded: exp,
-                    });
-                    ty += LEFT_ROW_H;
-                    if exp {
-                        push_tree_children(drv, 1, tw, &mut ty, max_y, state, &mut left_items);
-                    }
+                    ty += 8.0;
                 }
-                ty += 8.0;
+
+                // 3. NETWORK (mapped drives + custom UNC paths)
                 if ty + 22.0 <= max_y {
                     left_headers.push((RectF::new(12.0, ty, tw - 44.0, 20.0), "NETWORK".into()));
                     network_add_btn = Some(RectF::new(tw - 30.0, ty - 1.0, 22.0, 20.0));
@@ -365,7 +419,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                         left_items.push(LeftEntryItem {
                             rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
                             label: ndrv.clone(),
-                            icon: "🌐",
+                            icon: "net",
+                            kind: LeftItemKind::NetworkDrive(ndrv.clone()),
                             match_path: Some(ndrv.to_lowercase()),
                             action: LeftEntryAction::Navigate(ndrv.clone()),
                             indent: 0,
@@ -383,7 +438,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                         left_items.push(LeftEntryItem {
                             rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
                             label: lbl,
-                            icon: "🌐",
+                            icon: "net",
+                            kind: LeftItemKind::NetworkCustom(npath.clone()),
                             match_path: Some(npath.to_lowercase()),
                             action: LeftEntryAction::Navigate(npath.clone()),
                             indent: 0,
@@ -393,8 +449,41 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                         });
                         ty += LEFT_ROW_H;
                     }
+                    ty += 8.0;
                 }
-                // Compact RECENT section folded cleanly at bottom of Tree (replaces redundant Mini tab!)
+
+                // 4. QUICK ACCESS (placed below Local Drives & Network)
+                if ty + 22.0 <= max_y {
+                    left_headers.push((RectF::new(12.0, ty, tw - 44.0, 20.0), "QUICK ACCESS".into()));
+                    quick_access_add_btn = Some(RectF::new(tw - 30.0, ty - 1.0, 22.0, 20.0));
+                    ty += 22.0;
+                    for (fav_idx, fav) in state.config.favorites.iter().enumerate() {
+                        if ty + LEFT_ROW_H > max_y {
+                            break;
+                        }
+                        let lbl = std::path::Path::new(fav)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(fav)
+                            .to_string();
+                        left_items.push(LeftEntryItem {
+                            rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
+                            label: lbl,
+                            icon: "fav",
+                            kind: LeftItemKind::QuickAccess(fav_idx, fav.clone()),
+                            match_path: Some(fav.to_lowercase()),
+                            action: LeftEntryAction::Navigate(fav.clone()),
+                            indent: 0,
+                            toggle_rect: None,
+                            expand_path: None,
+                            is_expanded: false,
+                        });
+                        ty += LEFT_ROW_H;
+                    }
+                }
+
+                // 5. Compact RECENT section at bottom
                 if !state.mini_tree.paths.is_empty() && ty + 48.0 <= max_y {
                     ty += 8.0;
                     left_headers.push((RectF::new(12.0, ty, tw - 20.0, 20.0), "RECENT".into()));
@@ -413,7 +502,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                         left_items.push(LeftEntryItem {
                             rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
                             label: lbl,
-                            icon: "🕒",
+                            icon: "recent",
+                            kind: LeftItemKind::Recent,
                             match_path: Some(s.to_lowercase()),
                             action: LeftEntryAction::Navigate(s),
                             indent: 0,
@@ -425,48 +515,6 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                     }
                 }
             }
-            LeftPanelMode::MiniTree => {}
-            LeftPanelMode::Catalog => {
-                let mut last_cat = String::new();
-                for item in &state.catalog.items {
-                    if item.category != last_cat {
-                        if !last_cat.is_empty() {
-                            ty += 8.0;
-                        }
-                        if ty + 22.0 > max_y {
-                            break;
-                        }
-                        left_headers.push((RectF::new(12.0, ty, tw - 44.0, 20.0), item.category.clone()));
-                        if item.category.eq_ignore_ascii_case("TOOLS") {
-                            catalog_add_tool_btn = Some(RectF::new(tw - 30.0, ty - 1.0, 22.0, 20.0));
-                        }
-                        ty += 22.0;
-                        last_cat = item.category.clone();
-                    }
-                    if ty + LEFT_ROW_H > max_y {
-                        break;
-                    }
-                    let (icon, match_path, action) = match &item.action {
-                        CatalogAction::OpenFolder(p) => {
-                            ("📂", Some(p.to_lowercase()), LeftEntryAction::Navigate(p.clone()))
-                        }
-                        CatalogAction::RunFilter(f) => ("🔎", None, LeftEntryAction::RunFilter(f.clone())),
-                        CatalogAction::OpenApp(a) => ("⚡", None, LeftEntryAction::OpenApp(a.clone())),
-                    };
-                    left_items.push(LeftEntryItem {
-                        rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
-                        label: item.name.clone(),
-                        icon,
-                        match_path,
-                        action,
-                        indent: 0,
-                        toggle_rect: None,
-                        expand_path: None,
-                        is_expanded: false,
-                    });
-                    ty += LEFT_ROW_H;
-                }
-            }
             LeftPanelMode::Paper => {
                 left_headers.push((
                     RectF::new(12.0, ty, tw - 20.0, 20.0),
@@ -476,7 +524,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                 left_items.push(LeftEntryItem {
                     rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
                     label: "Open in Tab (Ctrl+Shift+P adds)".into(),
-                    icon: "📌",
+                    icon: "paper_open",
+                    kind: LeftItemKind::Paper,
                     match_path: None,
                     action: LeftEntryAction::OpenPaperTab,
                     indent: 0,
@@ -501,7 +550,8 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                     left_items.push(LeftEntryItem {
                         rect: RectF::new(6.0, ty, tw - 14.0, LEFT_ROW_H - 2.0),
                         label: lbl,
-                        icon: "📄",
+                        icon: "paper_item",
+                        kind: LeftItemKind::Paper,
                         match_path: None,
                         action: LeftEntryAction::Navigate(parent),
                         indent: 0,
@@ -610,8 +660,6 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
                 ("show_system".into(), "Show Protected System Files".into(), on_off(state.config.show_system), state.config.show_system),
                 ("folders_first".into(), "Always Sort Folders First".into(), on_off(state.config.folders_first), state.config.folders_first),
                 ("color_filter".into(), "Color Filters (Extension Highlight)".into(), on_off(state.color_filter.enabled), state.color_filter.enabled),
-                ("ghost_filter".into(), "Ghost Filter (Hide Dotfiles / Clutter)".into(), on_off(state.ghost_filter.enabled), state.ghost_filter.enabled),
-                ("show_catalog_tab".into(), "Show Catalog (Cat) Tab in Left Panel".into(), on_off(state.config.show_catalog_tab), state.config.show_catalog_tab),
                 (
                     "terminal_shell".into(),
                     "Terminal Shell (Ctrl+~)".into(),
@@ -763,8 +811,57 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
             (None, Vec::new(), Vec::new())
         };
 
+    // Quick Folder Jump Modal (`Ctrl+J`, zoxide-style instant directory jump!)
+    let (quick_jump_modal, quick_jump_rows) = if state.focus == InputFocus::QuickJumpModal {
+        let jw = 600.0f32.min(width - 40.0);
+        let max_rows = state.quick_jump_results.len().min(10);
+        let jh = 58.0 + max_rows.max(1) as f32 * 30.0;
+        let jx = ((width - jw) * 0.5).max(16.0);
+        let jy = 78.0f32.min((height - jh - 16.0).max(16.0));
+        let mut rows = Vec::with_capacity(max_rows);
+        for (i, p) in state.quick_jump_results.iter().take(10).enumerate() {
+            let leaf = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            let full = p.to_string_lossy().into_owned();
+            rows.push((RectF::new(jx + 10.0, jy + 50.0 + i as f32 * 30.0, jw - 20.0, 28.0), leaf, full));
+        }
+        (Some(RectF::new(jx, jy, jw, jh)), rows)
+    } else {
+        (None, Vec::new())
+    };
+
+    let (status_toggle_btn, status_pause_btn, status_cancel_btn) = if state.copy_progress.is_some() {
+        let by = status_bar.y + 3.0;
+        let bh = STATUS_H - 6.0;
+        let cancel_r = RectF::new((width - 30.0).max(0.0), by, 22.0, bh);
+        let pause_r = RectF::new((width - 56.0).max(0.0), by, 22.0, bh);
+        let toggle_r = RectF::new((width - 82.0).max(0.0), by, 22.0, bh);
+        (Some(toggle_r), Some(pause_r), Some(cancel_r))
+    } else {
+        (None, None, None)
+    };
+
+    // Hybrid Bottom-Right Floating Progress Card (auto-expands for ops >= 1s, non-modal!)
+    let (progress_card, progress_card_min_btn, progress_card_pause_btn, progress_card_cancel_btn) =
+        if state.should_show_progress_card() {
+            let cw = 368.0f32.min((width - 24.0).max(240.0));
+            let ch = 122.0f32;
+            let cx = (width - cw - 12.0).max(12.0);
+            let cy = (status_bar.y - ch - 8.0).max(TOOLBAR_H + ADDRESS_H + 8.0);
+            let card = RectF::new(cx, cy, cw, ch);
+            let min_btn = RectF::new(cx + cw - 32.0, cy + 8.0, 22.0, 22.0);
+            let pause_btn = RectF::new(cx + cw - 146.0, cy + ch - 32.0, 66.0, 24.0);
+            let cancel_btn = RectF::new(cx + cw - 74.0, cy + ch - 32.0, 62.0, 24.0);
+            (Some(card), Some(min_btn), Some(pause_btn), Some(cancel_btn))
+        } else {
+            (None, None, None, None)
+        };
+
     UiLayout {
-        toolbar,
         address_bar,
         breadcrumbs,
         filter_box,
@@ -774,11 +871,11 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
         left_items,
         quick_access_add_btn,
         network_add_btn,
-        catalog_add_tool_btn,
         preview_panel,
         panes,
         status_bar,
         toolbar_buttons,
+        toolbar_dividers,
         palette_modal,
         palette_rows,
         settings_modal,
@@ -792,6 +889,15 @@ pub fn compute_layout(width: f32, height: f32, state: &AppState) -> UiLayout {
         batch_rename_modal,
         batch_rename_fields,
         batch_rename_btns,
+        quick_jump_modal,
+        quick_jump_rows,
+        status_toggle_btn,
+        status_pause_btn,
+        status_cancel_btn,
+        progress_card,
+        progress_card_min_btn,
+        progress_card_pause_btn,
+        progress_card_cancel_btn,
     }
 }
 
@@ -842,6 +948,9 @@ pub struct Renderer {
     font_center: IDWriteTextFormat,
     font_right: IDWriteTextFormat,
     font_mono: IDWriteTextFormat,
+    font_icon: IDWriteTextFormat,
+    font_icon_sm: IDWriteTextFormat,
+    font_pill: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -851,13 +960,19 @@ impl Renderer {
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
-        let font_ui = create_text_format(&dwrite_factory, w!("Segoe UI"), 13.0, false, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let font_bold = create_text_format(&dwrite_factory, w!("Segoe UI"), 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let font_h1 = create_text_format(&dwrite_factory, w!("Segoe UI"), 18.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        let font_h2 = create_text_format(&dwrite_factory, w!("Segoe UI"), 15.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        let font_center = create_text_format(&dwrite_factory, w!("Segoe UI"), 12.0, true, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
-        let font_right = create_text_format(&dwrite_factory, w!("Segoe UI"), 12.5, false, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        let ui_family = pick_system_font(&dwrite_factory, w!("Segoe UI Variable Text"), w!("Segoe UI"));
+        let icon_family = pick_system_font(&dwrite_factory, w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"));
+
+        let font_ui = create_text_format(&dwrite_factory, ui_family, 13.0, false, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let font_bold = create_text_format(&dwrite_factory, ui_family, 13.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let font_h1 = create_text_format(&dwrite_factory, ui_family, 18.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        let font_h2 = create_text_format(&dwrite_factory, ui_family, 15.0, true, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        let font_center = create_text_format(&dwrite_factory, ui_family, 12.0, true, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let font_right = create_text_format(&dwrite_factory, ui_family, 12.5, false, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
         let font_mono = create_text_format(&dwrite_factory, w!("Consolas"), 12.0, false, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        let font_icon = create_text_format(&dwrite_factory, icon_family, 13.5, false, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let font_icon_sm = create_text_format(&dwrite_factory, icon_family, 11.5, false, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let font_pill = create_text_format(&dwrite_factory, ui_family, 11.5, true, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
 
         Ok(Self {
             d2d_factory,
@@ -872,6 +987,9 @@ impl Renderer {
             font_center,
             font_right,
             font_mono,
+            font_icon,
+            font_icon_sm,
+            font_pill,
         })
     }
 
@@ -882,6 +1000,8 @@ impl Renderer {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
+                dpiX: 96.0,
+                dpiY: 96.0,
                 ..Default::default()
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -893,11 +1013,23 @@ impl Renderer {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let target = unsafe { self.d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? };
+            unsafe {
+                target.SetDpi(96.0, 96.0);
+            }
             let brush = unsafe {
                 target.CreateSolidColorBrush(&ColorRgba::from_hex(0xFFFFFF, 1.0).to_d2d(), None)?
             };
             self.target = Some(target);
             self.brush = Some(brush);
+        } else if let Some(ref target) = self.target {
+            let cur = unsafe { target.GetPixelSize() };
+            let tw = width.max(1);
+            let th = height.max(1);
+            if cur.width != tw || cur.height != th {
+                unsafe {
+                    let _ = target.Resize(&D2D_SIZE_U { width: tw, height: th });
+                }
+            }
         }
         Ok(())
     }
@@ -924,7 +1056,8 @@ impl Renderer {
             || state.focus == InputFocus::CommandPalette
             || state.focus == InputFocus::SettingsModal
             || state.focus == InputFocus::ConflictModal
-            || state.focus == InputFocus::BatchRenameModal;
+            || state.focus == InputFocus::BatchRenameModal
+            || state.focus == InputFocus::QuickJumpModal;
         let target = self.target.as_ref().unwrap().clone();
         let brush = self.brush.as_ref().unwrap().clone();
         let layout = compute_layout(w as f32, h as f32, state);
@@ -942,19 +1075,33 @@ impl Renderer {
             target.BeginDraw();
             target.Clear(Some(&th.bg_window.to_d2d()));
 
-            // 1. Sleek Modern Ghost Toolbar (borderless idle, soft hover pill, subtle elevated active + thin 2px underline)
-            fill_rect(&target, &brush, layout.toolbar, th.bg_toolbar);
+            // 1. 2-Row Slim Fluent 2 Header (Row 1: Nav + Breadcrumb + Filter | Row 2: Grouped Action Bar)
+            fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, TOOLBAR_H + ADDRESS_H), th.bg_toolbar);
             draw_hline(&target, &brush, 0.0, w as f32, TOOLBAR_H, th.border);
+            draw_hline(&target, &brush, 0.0, w as f32, TOOLBAR_H + ADDRESS_H, th.border);
+
             let active_pill_bg = if is_dark {
-                ColorRgba::from_hex(0x30303A, 1.0)
+                ColorRgba::from_hex(0x5E9EFF, 0.16)
             } else {
-                ColorRgba::from_hex(0xE2E8F0, 1.0)
+                ColorRgba::from_hex(0x2563EB, 0.11)
+            };
+            let active_pill_fg = if is_dark {
+                ColorRgba::from_hex(0x8AB8FF, 1.0)
+            } else {
+                ColorRgba::from_hex(0x1D4ED8, 1.0)
             };
             let pressed_pill_bg = if is_dark {
-                ColorRgba::from_hex(0x3B3B48, 1.0)
+                ColorRgba::from_hex(0xFFFFFF, 0.11)
             } else {
-                ColorRgba::from_hex(0xCBD5E1, 1.0)
+                ColorRgba::from_hex(0x0F172A, 0.09)
             };
+
+            // Row 2 Vertical Group Dividers
+            for &dx in &layout.toolbar_dividers {
+                draw_vline(&target, &brush, dx, TOOLBAR_H + 9.0, TOOLBAR_H + ADDRESS_H - 9.0, th.border);
+            }
+
+            // Render all Row 1 (Nav icons) & Row 2 (Action pills + Right utility icons)
             for &(rect, id, label) in &layout.toolbar_buttons {
                 let tgt = UiTarget::ToolbarBtn(id);
                 let is_pressed = state.pressed_target.as_ref() == Some(&tgt);
@@ -962,74 +1109,89 @@ impl Renderer {
                 let active_btn = (id == "dual" && state.config.pane_layout != PaneLayoutMode::Single)
                     || (id == "tree" && state.config.show_tree)
                     || (id == "preview" && state.config.show_preview)
-                    || (id == "branch" && state.active_pane_ref().active().is_branch_view)
-                    || (id == "ghost" && state.ghost_filter.enabled)
-                    || (id == "preset" && state.visual_preset != crate::power::VisualFilterPreset::All)
-                    || (id == "hoverbox" && state.hover_box_enabled)
                     || (id == "hidden" && state.config.show_hidden);
 
-                let draw_r = if is_pressed { rect.offset(0.0, 1.0) } else { rect };
+                let draw_r = if is_pressed { rect.offset(0.0, 0.5) } else { rect };
                 if is_pressed {
                     fill_rounded(&target, &brush, draw_r, 6.0, pressed_pill_bg);
                 } else if active_btn {
                     fill_rounded(&target, &brush, draw_r, 6.0, active_pill_bg);
-                    let ind_w = (draw_r.w * 0.48).max(14.0);
-                    let ind_x = draw_r.x + (draw_r.w - ind_w) * 0.5;
-                    fill_rounded(
-                        &target,
-                        &brush,
-                        RectF::new(ind_x, draw_r.y + draw_r.h - 2.5, ind_w, 2.5),
-                        1.25,
-                        th.accent,
-                    );
                 } else if is_hover {
                     fill_rounded(&target, &brush, draw_r, 6.0, th.bg_hover);
                 }
-                let display_lbl = if id == "preset" && state.visual_preset != crate::power::VisualFilterPreset::All {
-                    state.visual_preset.label()
-                } else {
-                    label
-                };
-                let txt_col = if active_btn || is_hover || is_pressed {
+                let txt_col = if active_btn {
+                    active_pill_fg
+                } else if is_hover || is_pressed {
                     th.text_primary
                 } else {
                     th.text_secondary
                 };
-                draw_text(&target, &brush, &self.font_center, display_lbl, draw_r, txt_col);
+                let glyph = toolbar_icon_glyph(id, is_dark);
+                if label.is_empty() {
+                    draw_text(&target, &brush, &self.font_icon, glyph, draw_r, txt_col);
+                } else {
+                    let icon_r = RectF::new(draw_r.x + 6.0, draw_r.y, 16.0, draw_r.h);
+                    let lbl_r = RectF::new(draw_r.x + 24.0, draw_r.y, (draw_r.w - 28.0).max(16.0), draw_r.h);
+                    draw_text(&target, &brush, &self.font_icon_sm, glyph, icon_r, txt_col);
+                    draw_text(
+                        &target,
+                        &brush,
+                        if active_btn { &self.font_bold } else { &self.font_ui },
+                        label,
+                        lbl_r,
+                        txt_col,
+                    );
+                }
             }
 
-            // 2. Address bar & Live Filter box
-            fill_rect(&target, &brush, RectF::new(0.0, TOOLBAR_H, w as f32, ADDRESS_H), th.bg_toolbar);
-            draw_hline(&target, &brush, 0.0, w as f32, TOOLBAR_H + ADDRESS_H, th.border);
-
+            // 2. Row 1 Center: Breadcrumb Address Bar & Row 1 Right: Filter/Search Box
             let addr_focused = state.focus == InputFocus::AddressBar || state.focus == InputFocus::AddNetworkPath;
-            fill_rounded(&target, &brush, layout.address_bar, 5.0, th.bg_input);
+            fill_rounded(&target, &brush, layout.address_bar, 6.0, th.bg_input);
             stroke_rounded(
                 &target,
                 &brush,
                 layout.address_bar,
-                5.0,
+                6.0,
                 if addr_focused { th.border_active } else { th.border },
                 if addr_focused { 1.5 } else { 1.0 },
             );
             if state.focus == InputFocus::AddressBar || state.focus == InputFocus::AddNetworkPath {
                 // Native Win32 EDIT control is visible and handles full caret/selection/IME rendering!
             } else {
+                let addr_glyph = if state.active_pane_ref().active().is_computer_view {
+                    "\u{E7F4}"
+                } else {
+                    "\u{E8B7}"
+                };
+                draw_text(
+                    &target,
+                    &brush,
+                    &self.font_icon_sm,
+                    addr_glyph,
+                    RectF::new(layout.address_bar.x + 6.0, layout.address_bar.y, 18.0, layout.address_bar.h),
+                    if state.active_pane_ref().active().is_computer_view { th.accent } else { th.text_muted },
+                );
                 for (bi, (br, seg, _)) in layout.breadcrumbs.iter().enumerate() {
                     let is_h = state.hover_target.as_ref() == Some(&UiTarget::Breadcrumb(bi));
+                    let is_last = bi + 1 == layout.breadcrumbs.len();
                     if is_h {
                         fill_rounded(&target, &brush, *br, 4.0, th.bg_hover);
-                        stroke_rounded(&target, &brush, *br, 4.0, th.border_active, 1.0);
                     }
                     draw_text(
                         &target,
                         &brush,
-                        if bi + 1 == layout.breadcrumbs.len() { &self.font_bold } else { &self.font_ui },
+                        if is_last { &self.font_bold } else { &self.font_ui },
                         seg,
-                        inset(*br, 6.0, 0.0),
-                        if is_h { th.accent } else { th.text_primary },
+                        inset(*br, 5.0, 0.0),
+                        if is_h {
+                            th.accent
+                        } else if is_last {
+                            th.text_primary
+                        } else {
+                            th.text_secondary
+                        },
                     );
-                    if bi + 1 < layout.breadcrumbs.len() {
+                    if !is_last {
                         draw_text(
                             &target,
                             &brush,
@@ -1043,14 +1205,22 @@ impl Renderer {
             }
 
             let filter_focused = state.focus == InputFocus::FilterBox || state.focus == InputFocus::SearchBox;
-            fill_rounded(&target, &brush, layout.filter_box, 5.0, th.bg_input);
+            fill_rounded(&target, &brush, layout.filter_box, 6.0, th.bg_input);
             stroke_rounded(
                 &target,
                 &brush,
                 layout.filter_box,
-                5.0,
+                6.0,
                 if filter_focused { th.border_active } else { th.border },
                 if filter_focused { 1.5 } else { 1.0 },
+            );
+            draw_text(
+                &target,
+                &brush,
+                &self.font_icon_sm,
+                "\u{E721}",
+                RectF::new(layout.filter_box.x + 6.0, layout.filter_box.y, 18.0, layout.filter_box.h),
+                if filter_focused { th.accent } else { th.text_muted },
             );
             let cur_filter = &state.active_pane_ref().active().live_filter;
             let (filter_display, filter_color) = if state.focus == InputFocus::SearchBox {
@@ -1062,9 +1232,16 @@ impl Renderer {
             } else {
                 ("Filter (Ctrl+F) / Find (Ctrl+Shift+F)".to_string(), th.text_muted)
             };
-            draw_text(&target, &brush, &self.font_ui, &filter_display, inset(layout.filter_box, 8.0, 0.0), filter_color);
+            draw_text(
+                &target,
+                &brush,
+                &self.font_ui,
+                &filter_display,
+                RectF::new(layout.filter_box.x + 25.0, layout.filter_box.y, (layout.filter_box.w - 31.0).max(20.0), layout.filter_box.h),
+                filter_color,
+            );
 
-            // 3. Left Panel (Tree / Mini Tree / Catalog / Paper) with TACTILE hover, press, & active selection pill!
+            // 3. Left Panel (Tree | Paper) — Fluent 2 Sidebar with crisp vector icons!
             if let Some(tr) = layout.tree_panel {
                 fill_rect(&target, &brush, tr, th.bg_window);
                 let tree_split_active = state.hover_target == Some(UiTarget::TreeSplitter)
@@ -1075,12 +1252,17 @@ impl Renderer {
                     draw_vline(&target, &brush, tr.x + tr.w - 1.0, tr.y, tr.y + tr.h, th.border);
                 }
 
-                // Sleek Segmented Control Track for Left Panel Modes (Tree | Mini | Cat | Paper)
-                let seg_track = RectF::new(tr.x + 5.0, tr.y + 4.0, tr.w - 11.0, 30.0);
+                // Clean Fluent Segmented Switcher (Tree | Paper)
+                let seg_track = RectF::new(tr.x + 6.0, tr.y + 5.0, tr.w - 13.0, 28.0);
                 let seg_track_bg = if is_dark {
-                    ColorRgba::from_hex(0x121216, 1.0)
+                    ColorRgba::from_hex(0x0E1014, 1.0)
                 } else {
-                    ColorRgba::from_hex(0xE5E7EB, 1.0)
+                    ColorRgba::from_hex(0xE4E7F0, 1.0)
+                };
+                let seg_active_bg = if is_dark {
+                    ColorRgba::from_hex(0x232630, 1.0)
+                } else {
+                    ColorRgba::from_hex(0xFFFFFF, 1.0)
                 };
                 fill_rounded(&target, &brush, seg_track, 7.0, seg_track_bg);
 
@@ -1089,17 +1271,10 @@ impl Renderer {
                     let is_active = state.left_mode == mode;
                     let is_pressed = state.pressed_target.as_ref() == Some(&tgt);
                     let is_hover = state.hover_target.as_ref() == Some(&tgt);
-                    let r = if is_pressed { mr.offset(0.0, 0.5) } else { mr };
+                    let r = RectF::new(mr.x + 2.0, mr.y + 1.0, mr.w - 4.0, mr.h - 2.0);
+                    let r = if is_pressed { r.offset(0.0, 0.5) } else { r };
                     if is_active {
-                        fill_rounded(&target, &brush, r, 5.0, active_pill_bg);
-                        let ind_w = (r.w * 0.44).max(12.0);
-                        fill_rounded(
-                            &target,
-                            &brush,
-                            RectF::new(r.x + (r.w - ind_w) * 0.5, r.y + r.h - 2.0, ind_w, 2.0),
-                            1.0,
-                            th.accent,
-                        );
+                        fill_rounded(&target, &brush, r, 5.0, seg_active_bg);
                     } else if is_hover {
                         fill_rounded(&target, &brush, r, 5.0, th.bg_hover);
                     }
@@ -1113,9 +1288,9 @@ impl Renderer {
                     );
                 }
 
-                // Section headers + Quick Access "+" Pin button
+                // Section headers + "+" Pin buttons
                 for (hr, title) in &layout.left_headers {
-                    draw_text(&target, &brush, &self.font_bold, title, *hr, th.text_muted);
+                    draw_text(&target, &brush, &self.font_pill, title, RectF::new(hr.x, hr.y, hr.w, hr.h), th.text_muted);
                 }
                 if let Some(add_r) = layout.quick_access_add_btn {
                     let is_h = state.hover_target == Some(UiTarget::QuickAccessAdd);
@@ -1126,7 +1301,7 @@ impl Renderer {
                     } else if is_h {
                         fill_rounded(&target, &brush, r, 4.0, th.bg_hover);
                     }
-                    draw_text(&target, &brush, &self.font_center, "+", r, if is_h || is_p { th.text_primary } else { th.text_muted });
+                    draw_text(&target, &brush, &self.font_icon_sm, "\u{E710}", r, if is_h || is_p { th.text_primary } else { th.text_muted });
                 }
                 if let Some(net_r) = layout.network_add_btn {
                     let is_h = state.hover_target == Some(UiTarget::NetworkAdd);
@@ -1137,44 +1312,28 @@ impl Renderer {
                     } else if is_h {
                         fill_rounded(&target, &brush, r, 4.0, th.bg_hover);
                     }
-                    draw_text(&target, &brush, &self.font_center, "+", r, if is_h || is_p { th.text_primary } else { th.text_muted });
-                }
-                if let Some(cat_r) = layout.catalog_add_tool_btn {
-                    let is_h = state.hover_target == Some(UiTarget::CatalogAddTool);
-                    let is_p = state.pressed_target == Some(UiTarget::CatalogAddTool);
-                    let r = if is_p { cat_r.offset(0.0, 0.5) } else { cat_r };
-                    if is_p {
-                        fill_rounded(&target, &brush, r, 4.0, pressed_pill_bg);
-                    } else if is_h {
-                        fill_rounded(&target, &brush, r, 4.0, th.bg_hover);
-                    }
-                    draw_text(&target, &brush, &self.font_center, "+", r, if is_h || is_p { th.text_primary } else { th.text_muted });
+                    draw_text(&target, &brush, &self.font_icon_sm, "\u{E710}", r, if is_h || is_p { th.text_primary } else { th.text_muted });
                 }
 
-                // Interactive items — EXACT SAME clean borderless Fluent style as File List rows!
+                // Sidebar items — rounded 6px Fluent pill + crisp vector icon
                 for (idx, item) in layout.left_items.iter().enumerate() {
                     let tgt = UiTarget::LeftItem(idx);
                     let is_pressed = state.pressed_target.as_ref() == Some(&tgt);
                     let is_hover = state.hover_target.as_ref() == Some(&tgt);
                     let is_selected = item.match_path.as_deref() == Some(active_path_lower.as_str());
 
-                    let draw_r = if is_pressed {
-                        item.rect.offset(1.0, 0.5)
-                    } else {
-                        item.rect
-                    };
-
+                    let draw_r = if is_pressed { item.rect.offset(0.5, 0.5) } else { item.rect };
                     if is_pressed || is_selected {
-                        fill_rounded(&target, &brush, draw_r, 4.0, th.bg_selected);
+                        fill_rounded(&target, &brush, draw_r, 6.0, th.bg_selected);
                         fill_rounded(
                             &target,
                             &brush,
-                            RectF::new(draw_r.x + 1.0, draw_r.y + 3.0, 3.0, draw_r.h - 6.0),
+                            RectF::new(draw_r.x + 1.0, draw_r.y + 5.0, 3.0, draw_r.h - 10.0),
                             1.5,
                             th.accent,
                         );
                     } else if is_hover {
-                        fill_rounded(&target, &brush, draw_r, 4.0, th.bg_hover);
+                        fill_rounded(&target, &brush, draw_r, 6.0, th.bg_hover);
                     }
 
                     let txt_color = if is_pressed || is_selected || is_hover {
@@ -1184,8 +1343,8 @@ impl Renderer {
                     };
                     let fmt = if is_selected { &self.font_bold } else { &self.font_ui };
                     let ind_px = item.indent as f32 * 14.0;
-                    let text_left = if let Some(tog_r) = item.toggle_rect {
-                        let chev = if item.is_expanded { "▾" } else { "▸" };
+                    let icon_left = if let Some(tog_r) = item.toggle_rect {
+                        let chev = if item.is_expanded { "\u{E70D}" } else { "\u{E76C}" };
                         let chev_h = item
                             .expand_path
                             .as_ref()
@@ -1193,20 +1352,30 @@ impl Renderer {
                         draw_text(
                             &target,
                             &brush,
-                            &self.font_center,
+                            &self.font_icon_sm,
                             chev,
                             tog_r,
                             if chev_h { th.accent } else { th.text_muted },
                         );
-                        ind_px + 22.0
+                        ind_px + 20.0
                     } else {
-                        ind_px + 11.0
+                        ind_px + 10.0
                     };
+                    let (glyph, icon_col) = sidebar_icon_glyph(item.icon, is_selected, is_dark, th);
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_icon_sm,
+                        glyph,
+                        RectF::new(draw_r.x + icon_left, draw_r.y, 16.0, draw_r.h),
+                        icon_col,
+                    );
+                    let text_left = icon_left + 21.0;
                     draw_text(
                         &target,
                         &brush,
                         fmt,
-                        &format!("{}  {}", item.icon, item.label),
+                        &item.label,
                         RectF::new(draw_r.x + text_left, draw_r.y, (draw_r.w - text_left - 6.0).max(20.0), draw_r.h),
                         txt_color,
                     );
@@ -1234,22 +1403,27 @@ impl Renderer {
                 };
                 fill_rect(&target, &brush, pl.bounds, pane_bg);
 
-                // Tab bar
+                // Tab bar (Modern Fluent 2 connected rounded tabs + hover/active `×` close button)
                 let tabbar_bg = if is_active_pane || !is_dual {
                     th.bg_tab_inactive
                 } else {
                     inactive_bg
                 };
                 fill_rect(&target, &brush, pl.tab_bar, tabbar_bg);
+                draw_hline(&target, &brush, pl.bounds.x, pl.bounds.x + pl.bounds.w, pl.tab_bar.y + TABBAR_H - 1.0, th.border);
 
-                let mut tx = pl.tab_bar.x + 6.0;
+                let tab_count = pane.tabs.len();
+                let mut tx = pl.tab_bar.x + 8.0;
                 for (ti, t) in pane.tabs.iter().enumerate() {
                     let is_cur = ti == pane.active_tab;
                     let tgt = UiTarget::PaneTab(p_idx, ti);
-                    let is_hover = state.hover_target.as_ref() == Some(&tgt);
-                    let tw = 156.0f32
-                        .min((pl.tab_bar.w - 44.0) / pane.tabs.len().max(1) as f32)
-                        .max(68.0);
+                    let close_tgt = UiTarget::PaneTabClose(p_idx, ti);
+                    let is_hover = state.hover_target.as_ref() == Some(&tgt)
+                        || state.hover_target.as_ref() == Some(&close_tgt);
+                    let is_close_hover = state.hover_target.as_ref() == Some(&close_tgt);
+                    let tw = 164.0f32
+                        .min((pl.tab_bar.w - 48.0) / tab_count.max(1) as f32)
+                        .max(76.0);
                     let tr = RectF::new(tx, pl.tab_bar.y + 4.0, tw, TABBAR_H - 4.0);
                     let tab_bg = if is_cur {
                         if is_active_pane { th.bg_tab_active } else { th.bg_surface }
@@ -1258,29 +1432,62 @@ impl Renderer {
                     } else {
                         tabbar_bg
                     };
-                    fill_rounded(&target, &brush, tr, 5.0, tab_bg);
-                    if is_cur && is_active_pane {
-                        fill_rect(
-                            &target,
-                            &brush,
-                            RectF::new(tr.x + 6.0, tr.y + tr.h - 2.5, tr.w - 12.0, 2.5),
-                            th.accent,
-                        );
+                    if is_cur {
+                        fill_rounded(&target, &brush, RectF::new(tr.x, tr.y, tr.w, tr.h + 4.0), 6.0, tab_bg);
+                        stroke_rounded(&target, &brush, RectF::new(tr.x, tr.y, tr.w, tr.h + 4.0), 6.0, th.border, 1.0);
+                        // Cover bottom seam so active tab melts cleanly into column header/surface
+                        fill_rect(&target, &brush, RectF::new(tr.x + 1.0, pl.tab_bar.y + TABBAR_H - 2.0, tr.w - 2.0, 3.0), tab_bg);
+                        if is_active_pane {
+                            fill_rounded(
+                                &target,
+                                &brush,
+                                RectF::new(tr.x + 10.0, tr.y + 1.0, tr.w - 20.0, 2.0),
+                                1.0,
+                                th.accent,
+                            );
+                        }
+                    } else if is_hover {
+                        fill_rounded(&target, &brush, RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h - 4.0), 6.0, tab_bg);
                     }
-                    let prefix = if is_dual && is_cur && is_active_pane {
-                        "● "
+
+                    let icon_glyph = if t.is_computer_view {
+                        "\u{E7F4}"
                     } else if t.locked {
-                        "🔒 "
+                        "\u{E72E}"
+                    } else if t.is_search_tab {
+                        "\u{E721}"
                     } else {
-                        ""
+                        "\u{E8B7}"
                     };
-                    let title = format!("{}{}", prefix, t.title());
+                    let icon_col = if t.is_computer_view || t.locked {
+                        th.accent
+                    } else if is_cur && is_active_pane {
+                        th.text_folder
+                    } else {
+                        th.text_muted
+                    };
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_icon_sm,
+                        icon_glyph,
+                        RectF::new(tr.x + 8.0, tr.y, 14.0, tr.h),
+                        icon_col,
+                    );
+
+                    let show_close = tab_count > 1 && (is_cur || is_hover) && !t.locked;
+                    let title_right_pad = if show_close { 24.0 } else { 8.0 };
+                    let title = if is_dual && is_cur && is_active_pane {
+                        format!("● {}", t.title())
+                    } else {
+                        t.title()
+                    };
                     draw_text(
                         &target,
                         &brush,
                         if is_cur { &self.font_bold } else { &self.font_ui },
                         &title,
-                        inset(tr, 8.0, 0.0),
+                        RectF::new(tr.x + 26.0, tr.y, (tr.w - 26.0 - title_right_pad).max(16.0), tr.h),
                         if is_cur && is_active_pane {
                             th.text_primary
                         } else if is_cur {
@@ -1289,77 +1496,130 @@ impl Renderer {
                             th.text_muted
                         },
                     );
-                    tx += tw + 3.0;
+                    if show_close {
+                        let cr = RectF::new(tr.x + tr.w - 21.0, tr.y + 5.0, 16.0, 16.0);
+                        if is_close_hover {
+                            fill_rounded(&target, &brush, cr, 4.0, ColorRgba { a: 0.24, ..th.danger });
+                        }
+                        draw_text(
+                            &target,
+                            &brush,
+                            &self.font_center,
+                            "×",
+                            cr,
+                            if is_close_hover { th.danger } else { th.text_muted },
+                        );
+                    }
+                    tx += tw + 4.0;
                 }
                 // "+" New Tab button
-                let plus_r = RectF::new(tx + 2.0, pl.tab_bar.y + 5.0, 24.0, TABBAR_H - 9.0);
+                let plus_r = RectF::new(tx + 2.0, pl.tab_bar.y + 6.0, 22.0, 20.0);
                 let plus_hover = state.hover_target.as_ref() == Some(&UiTarget::PaneNewTab(p_idx));
-                fill_rounded(&target, &brush, plus_r, 4.0, if plus_hover { th.bg_hover } else { th.bg_surface });
-                draw_text(&target, &brush, &self.font_center, "+", plus_r, th.text_secondary);
+                if plus_hover {
+                    fill_rounded(&target, &brush, plus_r, 5.0, th.bg_hover);
+                }
+                draw_text(&target, &brush, &self.font_icon_sm, "\u{E710}", plus_r, if plus_hover { th.text_primary } else { th.text_muted });
 
-                // Column Headers
+                // Column Headers (dedicated rich Drive columns for My Computer, or normal file columns)
                 fill_rect(
                     &target,
                     &brush,
                     pl.col_header,
-                    if is_active_pane || !is_dual { th.bg_toolbar } else { th.bg_window },
+                    if is_active_pane || !is_dual { th.bg_surface } else { inactive_bg },
                 );
-                draw_hline(&target, &brush, pl.bounds.x, pl.bounds.x + pl.bounds.w, pl.col_header.y + HEADER_H, th.border);
-                let cols: [(&str, SortColumn, usize, f32, bool); 6] = [
-                    ("Name", SortColumn::Name, 0, state.config.col_widths[0], state.config.visible_cols[0]),
-                    ("Size", SortColumn::Size, 1, state.config.col_widths[1], state.config.visible_cols[1]),
-                    ("Ext", SortColumn::Extension, 2, state.config.col_widths[2], state.config.visible_cols[2]),
-                    ("Age", SortColumn::Age, 5, state.config.col_age_width, state.config.col_age_visible),
-                    ("Modified", SortColumn::Modified, 3, state.config.col_widths[3], state.config.visible_cols[3]),
-                    ("Created", SortColumn::Created, 4, state.config.col_widths[4], state.config.visible_cols[4]),
+                draw_hline(&target, &brush, pl.bounds.x, pl.bounds.x + pl.bounds.w, pl.col_header.y + HEADER_H - 1.0, th.border);
+
+                // Dedicated My Computer (내 PC) Drive Table — Name | Type | Total Size | Used Space (bar) | Free Space | Full % | Per Cluster | Vol Serial | File System
+                let comp_cols: [(&str, f32, bool); 10] = [
+                    ("", 30.0, true),
+                    ("Name ▲", 236.0, false),
+                    ("Type", 118.0, false),
+                    ("Total Size", 104.0, true),
+                    ("Used Space", 174.0, true),
+                    ("Free Space", 104.0, true),
+                    ("Full %", 74.0, true),
+                    ("Per Cluster", 84.0, true),
+                    ("Vol Serial", 94.0, true),
+                    ("File System", 88.0, false),
                 ];
-                let mut cx = pl.col_header.x;
-                for (cname, scol, ci, cw, vis) in cols {
-                    if !vis {
-                        continue;
-                    }
-                    if cx >= pl.bounds.x + pl.bounds.w {
-                        break;
-                    }
-                    let hr = RectF::new(cx, pl.col_header.y, cw.min(pl.bounds.x + pl.bounds.w - cx), HEADER_H);
-                    let col_hover = state.hover_target.as_ref() == Some(&UiTarget::ColHeader(p_idx, ci));
-                    let resize_hover = state.hover_target.as_ref() == Some(&UiTarget::ColResize(p_idx, ci))
-                        || state.resizing_col.is_some_and(|(rc, _, _)| rc == ci);
-                    if col_hover {
-                        fill_rect(&target, &brush, hr, th.bg_hover);
-                    }
-                    let arrow = if tab.sort_col == scol {
-                        match tab.sort_dir {
-                            SortDirection::Asc => " ▲",
-                            SortDirection::Desc => " ▼",
+
+                if tab.is_computer_view {
+                    let mut cx = pl.col_header.x;
+                    for (ci, &(cname, cw, right_align)) in comp_cols.iter().enumerate() {
+                        if cx >= pl.bounds.x + pl.bounds.w {
+                            break;
                         }
-                    } else {
-                        ""
-                    };
-                    draw_text(
-                        &target,
-                        &brush,
-                        &self.font_bold,
-                        &format!("{}{}", cname, arrow),
-                        inset(hr, 8.0, 0.0),
-                        if tab.sort_col == scol && is_active_pane {
-                            th.accent
+                        let hr = RectF::new(cx, pl.col_header.y, cw.min(pl.bounds.x + pl.bounds.w - cx), HEADER_H);
+                        let fmt = if right_align { &self.font_right } else { &self.font_bold };
+                        draw_text(
+                            &target,
+                            &brush,
+                            fmt,
+                            cname,
+                            inset(hr, 8.0, 0.0),
+                            if ci == 1 && is_active_pane { th.accent } else { th.text_secondary },
+                        );
+                        cx += cw;
+                    }
+                } else {
+                    let cols: [(&str, SortColumn, usize, f32, bool); 6] = [
+                        ("Name", SortColumn::Name, 0, state.config.col_widths[0], state.config.visible_cols[0]),
+                        ("Size", SortColumn::Size, 1, state.config.col_widths[1], state.config.visible_cols[1]),
+                        ("Ext", SortColumn::Extension, 2, state.config.col_widths[2], state.config.visible_cols[2]),
+                        ("Age", SortColumn::Age, 5, state.config.col_age_width, state.config.col_age_visible),
+                        ("Modified", SortColumn::Modified, 3, state.config.col_widths[3], state.config.visible_cols[3]),
+                        ("Created", SortColumn::Created, 4, state.config.col_widths[4], state.config.visible_cols[4]),
+                    ];
+                    let mut cx = pl.col_header.x;
+                    for (cname, scol, ci, cw, vis) in cols {
+                        if !vis {
+                            continue;
+                        }
+                        if cx >= pl.bounds.x + pl.bounds.w {
+                            break;
+                        }
+                        let hr = RectF::new(cx, pl.col_header.y, cw.min(pl.bounds.x + pl.bounds.w - cx), HEADER_H);
+                        let col_hover = state.hover_target.as_ref() == Some(&UiTarget::ColHeader(p_idx, ci));
+                        let resize_hover = state.hover_target.as_ref() == Some(&UiTarget::ColResize(p_idx, ci))
+                            || state.resizing_col.is_some_and(|(rc, _, _)| rc == ci);
+                        if col_hover {
+                            fill_rect(&target, &brush, hr, th.bg_hover);
+                        }
+                        let arrow = if tab.sort_col == scol {
+                            match tab.sort_dir {
+                                SortDirection::Asc => " ▲",
+                                SortDirection::Desc => " ▼",
+                            }
                         } else {
-                            th.text_secondary
-                        },
-                    );
-                    draw_vline(
-                        &target,
-                        &brush,
-                        cx + cw - 1.0,
-                        pl.col_header.y + 4.0,
-                        pl.col_header.y + HEADER_H - 4.0,
-                        if resize_hover { th.accent } else { th.border },
-                    );
-                    cx += cw;
+                            ""
+                        };
+                        draw_text(
+                            &target,
+                            &brush,
+                            &self.font_bold,
+                            &format!("{}{}", cname, arrow),
+                            inset(hr, 8.0, 0.0),
+                            if tab.sort_col == scol && is_active_pane {
+                                th.accent
+                            } else {
+                                th.text_secondary
+                            },
+                        );
+                        if resize_hover || col_hover {
+                            draw_vline(
+                                &target,
+                                &brush,
+                                cx + cw - 1.0,
+                                pl.col_header.y + 5.0,
+                                pl.col_header.y + HEADER_H - 5.0,
+                                if resize_hover { th.accent } else { th.border },
+                            );
+                        }
+                        cx += cw;
+                    }
                 }
 
-                // Virtualized File List Body
+                // Virtualized File List / My Computer Body
                 let total_rows = tab.visible_indices.len();
                 let first_row = (tab.scroll_y / ROW_H).floor().max(0.0) as usize;
                 let visible_count = (pl.list_body.h / ROW_H).ceil() as usize + 1;
@@ -1369,6 +1629,190 @@ impl Renderer {
 
                 if let Some(ref err) = tab.error {
                     draw_text(&target, &brush, &self.font_ui, err, inset(pl.list_body, 16.0, 16.0), th.danger);
+                } else if tab.is_computer_view {
+                    if tab.loading && tab.computer_drives.is_empty() {
+                        draw_text(&target, &brush, &self.font_ui, "Loading drives...", inset(pl.list_body, 16.0, 12.0), th.text_muted);
+                    } else {
+                        for vis_row in first_row..last_row {
+                            let Some(&raw_idx) = tab.visible_indices.get(vis_row) else {
+                                continue;
+                            };
+                            let Some(d) = tab.computer_drives.get(raw_idx) else {
+                                continue;
+                            };
+                            let ry = pl.list_body.y + (vis_row as f32 * ROW_H) - tab.scroll_y;
+                            let pill_r = RectF::new(pl.list_body.x + 6.0, ry + 1.0, (pl.list_body.w - 16.0).max(20.0), ROW_H - 2.0);
+                            let is_selected = tab.selected.contains(&vis_row);
+                            let is_focus_only = is_active_pane && tab.selected.is_empty() && tab.cursor == vis_row;
+                            let is_hover = state.hover_row == Some((p_idx, vis_row));
+
+                            if is_selected {
+                                fill_rounded(
+                                    &target,
+                                    &brush,
+                                    pill_r,
+                                    6.0,
+                                    if is_active_pane { th.bg_selected } else { th.bg_selected_inactive },
+                                );
+                                if is_active_pane {
+                                    fill_rounded(
+                                        &target,
+                                        &brush,
+                                        RectF::new(pill_r.x, pill_r.y + 5.0, 3.0, pill_r.h - 10.0),
+                                        1.5,
+                                        th.accent,
+                                    );
+                                }
+                            } else if is_hover {
+                                fill_rounded(&target, &brush, pill_r, 6.0, th.bg_hover);
+                            }
+                            if is_focus_only {
+                                stroke_rounded(&target, &brush, inset(pill_r, 0.5, 0.5), 6.0, ColorRgba { a: 0.55, ..th.accent }, 1.0);
+                            }
+
+                            let mut x = pl.list_body.x;
+                            let max_x = pl.bounds.x + pl.bounds.w;
+
+                            // Col 0: Row index (1, 2, 3...)
+                            let w0 = comp_cols[0].1;
+                            draw_text(
+                                &target,
+                                &brush,
+                                &self.font_right,
+                                &format!("{}", vis_row + 1),
+                                RectF::new(x, ry, w0 - 6.0, ROW_H),
+                                th.text_muted,
+                            );
+                            x += w0;
+
+                            // Col 1: Drive icon + Display Name
+                            let w1 = comp_cols[1].1;
+                            let drv_glyph = if d.is_network { "\u{E839}" } else { "\u{EDA2}" };
+                            let drv_col = if d.offline {
+                                th.text_muted
+                            } else if d.is_network {
+                                ColorRgba::from_hex(0x34D399, 1.0)
+                            } else if d.is_system {
+                                th.accent
+                            } else {
+                                th.text_secondary
+                            };
+                            draw_text(
+                                &target,
+                                &brush,
+                                &self.font_icon,
+                                drv_glyph,
+                                RectF::new(x + 6.0, ry, 18.0, ROW_H),
+                                drv_col,
+                            );
+                            draw_text(
+                                &target,
+                                &brush,
+                                if is_selected { &self.font_bold } else { &self.font_ui },
+                                &d.display_name,
+                                RectF::new(x + 28.0, ry, (w1 - 34.0).max(20.0), ROW_H),
+                                if d.offline { th.text_muted } else { th.text_primary },
+                            );
+                            x += w1;
+
+                            // Col 2: Type
+                            let w2 = comp_cols[2].1;
+                            if x < max_x {
+                                draw_text(&target, &brush, &self.font_ui, &d.drive_type, RectF::new(x + 8.0, ry, w2 - 12.0, ROW_H), th.text_secondary);
+                            }
+                            x += w2;
+
+                            // Col 3: Total Size
+                            let w3 = comp_cols[3].1;
+                            if x < max_x {
+                                let s = format_gb_exact(d.total_bytes);
+                                draw_text(&target, &brush, &self.font_right, &s, RectF::new(x + 4.0, ry, w3 - 12.0, ROW_H), th.text_secondary);
+                            }
+                            x += w3;
+
+                            // Col 4: Used Space (text + sleek rounded horizontal usage bar!)
+                            let w4 = comp_cols[4].1;
+                            if x < max_x {
+                                let bar_w = 64.0f32;
+                                let txt_w = (w4 - bar_w - 20.0).max(40.0);
+                                let used_s = format_gb_exact(d.used_bytes);
+                                draw_text(&target, &brush, &self.font_right, &used_s, RectF::new(x + 4.0, ry, txt_w, ROW_H), th.text_secondary);
+                                if d.total_bytes > 0 {
+                                    let bx = x + txt_w + 12.0;
+                                    let by = ry + (ROW_H - 9.0) * 0.5;
+                                    let track = RectF::new(bx, by, bar_w, 9.0);
+                                    let track_col = if is_dark {
+                                        ColorRgba::from_hex(0xFFFFFF, 0.12)
+                                    } else {
+                                        ColorRgba::from_hex(0x0F172A, 0.10)
+                                    };
+                                    fill_rounded(&target, &brush, track, 3.0, track_col);
+                                    let frac = (d.full_pct / 100.0).clamp(0.0, 1.0) as f32;
+                                    let fill_w = (bar_w * frac).max(if frac > 0.0 { 3.0 } else { 0.0 });
+                                    let bar_col = if d.full_pct >= 92.0 {
+                                        th.danger
+                                    } else if d.full_pct >= 80.0 {
+                                        ColorRgba::from_hex(0xF59E0B, 1.0)
+                                    } else {
+                                        th.accent
+                                    };
+                                    fill_rounded(&target, &brush, RectF::new(bx, by, fill_w, 9.0), 3.0, bar_col);
+                                }
+                            }
+                            x += w4;
+
+                            // Col 5: Free Space
+                            let w5 = comp_cols[5].1;
+                            if x < max_x {
+                                let s = format_gb_exact(d.free_bytes);
+                                draw_text(&target, &brush, &self.font_right, &s, RectF::new(x + 4.0, ry, w5 - 12.0, ROW_H), th.text_secondary);
+                            }
+                            x += w5;
+
+                            // Col 6: Full %
+                            let w6 = comp_cols[6].1;
+                            if x < max_x && d.total_bytes > 0 {
+                                let s = format!("{:.2} %", d.full_pct);
+                                let col = if d.full_pct >= 92.0 {
+                                    th.danger
+                                } else if d.full_pct >= 80.0 {
+                                    ColorRgba::from_hex(0xF59E0B, 1.0)
+                                } else {
+                                    th.text_secondary
+                                };
+                                draw_text(&target, &brush, &self.font_right, &s, RectF::new(x + 4.0, ry, w6 - 12.0, ROW_H), col);
+                            }
+                            x += w6;
+
+                            // Col 7: Per Cluster
+                            let w7 = comp_cols[7].1;
+                            if x < max_x {
+                                let s = format_cluster_size(d.bytes_per_cluster);
+                                draw_text(&target, &brush, &self.font_right, &s, RectF::new(x + 4.0, ry, w7 - 12.0, ROW_H), th.text_secondary);
+                            }
+                            x += w7;
+
+                            // Col 8: Vol Serial
+                            let w8 = comp_cols[8].1;
+                            if x < max_x {
+                                draw_text(&target, &brush, &self.font_right, &d.vol_serial, RectF::new(x + 4.0, ry, w8 - 12.0, ROW_H), th.text_muted);
+                            }
+                            x += w8;
+
+                            // Col 9: File System
+                            let w9 = comp_cols[9].1;
+                            if x < max_x {
+                                draw_text(
+                                    &target,
+                                    &brush,
+                                    &self.font_ui,
+                                    &d.file_system,
+                                    RectF::new(x + 8.0, ry, w9 - 12.0, ROW_H),
+                                    if d.offline { th.danger } else { th.text_secondary },
+                                );
+                            }
+                        }
+                    }
                 } else if tab.view_mode == ViewMode::Tiles || tab.view_mode == ViewMode::Thumbnails {
                     // Grid rendering for Tiles (220x52) and Thumbnails (116x96) view modes (1.14)
                     let (cell_w, cell_h) = if tab.view_mode == ViewMode::Tiles {
@@ -1422,7 +1866,7 @@ impl Renderer {
 
                         let icon_path = entry.full_path(&tab.path);
                         if tab.view_mode == ViewMode::Tiles {
-                            if let Some(bmp) = self.icon_cache.get_icon(&target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
+                            if let Some(bmp) = self.icon_cache.get_icon(hwnd, &target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
                                 let ir = RectF::new(card.x + 10.0, card.y + 11.0, 24.0, 24.0).to_d2d();
                                 target.DrawBitmap(bmp, Some(&ir), 1.0, windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                             }
@@ -1430,7 +1874,7 @@ impl Renderer {
                             let sub = if entry.is_dir() { "Folder".into() } else { format!("{}  •  .{}", format_size(entry.size), entry.extension()) };
                             draw_text(&target, &brush, &self.font_ui, &sub, RectF::new(card.x + 42.0, card.y + 24.0, card.w - 48.0, 16.0), th.text_muted);
                         } else {
-                            if let Some(bmp) = self.icon_cache.get_icon(&target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
+                            if let Some(bmp) = self.icon_cache.get_icon(hwnd, &target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
                                 let ir = RectF::new(card.x + (card.w - 36.0) * 0.5, card.y + 12.0, 36.0, 36.0).to_d2d();
                                 target.DrawBitmap(bmp, Some(&ir), 1.0, windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                             }
@@ -1443,36 +1887,35 @@ impl Renderer {
                             continue;
                         };
                         let ry = pl.list_body.y + (vis_row as f32 * ROW_H) - tab.scroll_y;
-                        let row_r = RectF::new(pl.list_body.x + 2.0, ry, pl.list_body.w - 12.0, ROW_H);
 
                         let is_selected = tab.selected.contains(&vis_row);
                         let is_focus_only = is_active_pane && tab.selected.is_empty() && tab.cursor == vis_row;
                         let is_hover = state.hover_row == Some((p_idx, vis_row));
 
+                        // Modern Compact 28px rounded inset selection/hover (clean single canvas, NO zebra stripes!)
+                        let pill_r = RectF::new(pl.list_body.x + 6.0, ry + 1.0, (pl.list_body.w - 16.0).max(20.0), ROW_H - 2.0);
                         if is_selected {
                             fill_rounded(
                                 &target,
                                 &brush,
-                                row_r,
-                                4.0,
+                                pill_r,
+                                6.0,
                                 if is_active_pane { th.bg_selected } else { th.bg_selected_inactive },
                             );
                             if is_active_pane {
                                 fill_rounded(
                                     &target,
                                     &brush,
-                                    RectF::new(row_r.x + 1.0, row_r.y + 3.0, 3.0, row_r.h - 6.0),
+                                    RectF::new(pill_r.x, pill_r.y + 5.0, 3.0, pill_r.h - 10.0),
                                     1.5,
                                     th.accent,
                                 );
                             }
                         } else if is_hover {
-                            fill_rounded(&target, &brush, row_r, 4.0, th.bg_hover);
-                        } else if vis_row % 2 == 1 && (is_active_pane || !is_dual) {
-                            fill_rect(&target, &brush, row_r, th.bg_row_alt);
+                            fill_rounded(&target, &brush, pill_r, 6.0, th.bg_hover);
                         }
                         if is_focus_only {
-                            stroke_rounded(&target, &brush, inset(row_r, 0.5, 0.5), 4.0, th.text_muted, 1.0);
+                            stroke_rounded(&target, &brush, inset(pill_r, 0.5, 0.5), 6.0, ColorRgba { a: 0.55, ..th.accent }, 1.0);
                         }
 
                         // Name cell + Tag Label dot + Color Filter
@@ -1485,10 +1928,10 @@ impl Renderer {
                             .and_then(|te| te.label)
                             .and_then(|l| l.to_rgba());
 
-                        let mut text_x = x + 10.0;
+                        let mut text_x = x + 14.0;
                         if let Some(lc) = tag_label_color {
-                            fill_rounded(&target, &brush, RectF::new(text_x, ry + 8.0, 9.0, 9.0), 4.5, lc);
-                            text_x += 14.0;
+                            fill_rounded(&target, &brush, RectF::new(text_x, ry + 10.0, 8.0, 8.0), 4.0, lc);
+                            text_x += 13.0;
                         }
 
                         let name_color = if entry.is_hidden() {
@@ -1500,10 +1943,10 @@ impl Renderer {
                         } else {
                             th.text_primary
                         };
-                        // Real Native Windows Shell Icon (16x16 GPU bitmap — per-file icon for .exe/.lnk/.ico!)
+                        // Real Native Windows Shell Icon (16x16 GPU bitmap — async per-file icon!)
                         let icon_path = entry.full_path(&tab.path);
-                        if let Some(bmp) = self.icon_cache.get_icon(&target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
-                            let icon_r = RectF::new(text_x, ry + 5.0, 16.0, 16.0).to_d2d();
+                        if let Some(bmp) = self.icon_cache.get_icon(hwnd, &target, entry.is_dir(), entry.extension_lower(), Some(&icon_path)) {
+                            let icon_r = RectF::new(text_x, ry + (ROW_H - 16.0) * 0.5, 16.0, 16.0).to_d2d();
                             target.DrawBitmap(
                                 bmp,
                                 Some(&icon_r),
@@ -1519,6 +1962,15 @@ impl Renderer {
                             && tab.cursor == vis_row;
                         let display_name = if is_renaming_this {
                             String::new()
+                        } else if (tab.is_search_tab || tab.is_paper_view || tab.is_branch_view)
+                            && entry.parent_override.is_some()
+                        {
+                            let loc = entry
+                                .parent_override
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            format!("{}   —   {}", entry.name, loc)
                         } else {
                             entry.name.clone()
                         };
@@ -1568,21 +2020,16 @@ impl Renderer {
                             x += w2;
                         }
 
-                        // OneCommander-style Color-Coded Age Badge Column (y / m / d / h / ')
+                        // Soft Fluent 2 Translucent Pill Age Badge Column
                         if state.config.col_age_visible {
                             let wa = state.config.col_age_width;
                             if x < pl.bounds.x + pl.bounds.w {
-                                if let Some((age_txt, badge_bg)) = format_age_badge(entry.created, entry.modified, now_ft) {
-                                    let pill = RectF::new(x + 4.0, ry + 3.0, (wa - 8.0).max(24.0), ROW_H - 6.0);
-                                    fill_rounded(&target, &brush, pill, 3.0, badge_bg);
-                                    draw_text(
-                                        &target,
-                                        &brush,
-                                        &self.font_right,
-                                        &age_txt,
-                                        RectF::new(pill.x + 2.0, pill.y, (pill.w - 8.0).max(12.0), pill.h),
-                                        ColorRgba::from_hex(0x18181B, 1.0),
-                                    );
+                                if let Some((age_txt, pill_bg, pill_fg)) = format_age_badge(entry.created, entry.modified, now_ft, is_dark) {
+                                    let pw = (age_txt.len() as f32 * 7.5 + 16.0).clamp(32.0, (wa - 10.0).max(32.0));
+                                    let px = x + (wa - pw) * 0.5;
+                                    let pill = RectF::new(px, ry + (ROW_H - 18.0) * 0.5, pw, 18.0);
+                                    fill_rounded(&target, &brush, pill, 9.0, pill_bg);
+                                    draw_text(&target, &brush, &self.font_pill, &age_txt, pill, pill_fg);
                                 }
                             }
                             x += wa;
@@ -1681,6 +2128,7 @@ impl Renderer {
                 if state.config.preview_images || state.config.preview_pdf || state.config.preview_media {
                     if let Some(ref img_path) = state.preview.path {
                         if let Some((bmp, iw, ih)) = self.icon_cache.get_preview_image(
+                            hwnd,
                             &target,
                             img_path,
                             state.config.preview_images,
@@ -1719,11 +2167,15 @@ impl Renderer {
                 }
 
                 overlay_rects.preview_has_image = rendered_image;
+                let max_bottom = match layout.progress_card {
+                    Some(card) => (pr.y + pr.h - 8.0).min(card.y - 8.0),
+                    None => pr.y + pr.h - 8.0,
+                };
                 let text_area = RectF::new(
                     pr.x + 10.0,
                     py,
                     (pr.w - 16.0).max(20.0),
-                    (pr.y + pr.h - py - 8.0).max(20.0),
+                    (max_bottom - py).max(0.0),
                 );
                 if !modal_covering && text_area.h > 24.0 && text_area.w > 40.0 {
                     // Native read-only multiline EDIT overlays `text_area` for full drag-select & copy
@@ -1789,41 +2241,10 @@ impl Renderer {
                 }
             }
 
-            // 6. Stage 2 (2.12) Hover Box Floating Preview Card
-            if state.hover_box_enabled {
-                if let Some((hp, hrow)) = state.hover_row {
-                    if let Some(entry) = state.panes[hp].active().entry_at_visible(hrow) {
-                        let (mx, my) = state.mouse_pos;
-                        let bw = 280.0f32;
-                        let bh = 86.0f32;
-                        let bx = (mx + 18.0).min(w as f32 - bw - 12.0).max(8.0);
-                        let by = (my + 18.0).min(h as f32 - bh - STATUS_H - 8.0).max(TOOLBAR_H + 8.0);
-                        let card = RectF::new(bx, by, bw, bh);
-                        fill_rounded(&target, &brush, card, 8.0, th.bg_toolbar);
-                        stroke_rounded(&target, &brush, card, 8.0, th.accent, 1.5);
-                        draw_text(&target, &brush, &self.font_bold, &entry.name, RectF::new(bx + 10.0, by + 8.0, bw - 20.0, 20.0), th.text_primary);
-                        let info = format!(
-                            "Size: {}  |  Ext: .{}\nModified: {}",
-                            if entry.is_dir() { "<DIR>".into() } else { format_size(entry.size) },
-                            entry.extension(),
-                            format_filetime(entry.modified)
-                        );
-                        draw_text(&target, &brush, &self.font_mono, &info, RectF::new(bx + 10.0, by + 32.0, bw - 20.0, 44.0), th.text_secondary);
-                    }
-                }
-            }
-
-            // 7. Stage 2 Command Palette & Scripting Overlay (Ctrl+K)
+            // 6. Command Palette Overlay (Ctrl+K) — Raycast / Fluent 2 soft shadow + 1px hairline
             if let Some(modal) = layout.palette_modal {
-                // Dimmed backdrop behind modal
-                fill_rect(
-                    &target,
-                    &brush,
-                    RectF::new(0.0, 0.0, w as f32, h as f32),
-                    ColorRgba::from_hex(0x000000, 0.35),
-                );
-                fill_rounded(&target, &brush, modal, 10.0, th.bg_toolbar);
-                stroke_rounded(&target, &brush, modal, 10.0, th.accent, 2.0);
+                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.42));
+                draw_modal_frame(&target, &brush, modal, is_dark, th);
 
                 let input_r = RectF::new(modal.x + 12.0, modal.y + 12.0, modal.w - 24.0, 32.0);
                 fill_rounded(&target, &brush, input_r, 6.0, th.bg_input);
@@ -1878,14 +2299,8 @@ impl Renderer {
 
             // 7.5 Settings Modal Overlay (F9 / Cfg button)
             if let Some(modal) = layout.settings_modal {
-                fill_rect(
-                    &target,
-                    &brush,
-                    RectF::new(0.0, 0.0, w as f32, h as f32),
-                    ColorRgba::from_hex(0x000000, 0.42),
-                );
-                fill_rounded(&target, &brush, modal, 10.0, th.bg_toolbar);
-                stroke_rounded(&target, &brush, modal, 10.0, th.accent, 2.0);
+                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.46));
+                draw_modal_frame(&target, &brush, modal, is_dark, th);
 
                 draw_text(
                     &target,
@@ -2009,6 +2424,7 @@ impl Renderer {
                 let mut showed_img = false;
                 if let Some(ref img_path) = state.preview.path {
                     if let Some((bmp, iw, ih)) = self.icon_cache.get_preview_image(
+                        hwnd,
                         &target,
                         img_path,
                         state.config.preview_images,
@@ -2135,9 +2551,8 @@ impl Renderer {
 
             // 7.8 Smart Overwrite Conflict Modal (1.24)
             if let (Some(modal), Some(req)) = (layout.conflict_modal, state.pending_conflict.as_ref()) {
-                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.48));
-                fill_rounded(&target, &brush, modal, 10.0, th.bg_toolbar);
-                stroke_rounded(&target, &brush, modal, 10.0, th.accent, 2.0);
+                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.50));
+                draw_modal_frame(&target, &brush, modal, is_dark, th);
                 let fname = req.dst_path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
                 draw_text(&target, &brush, &self.font_bold, "File Already Exists", RectF::new(modal.x + 16.0, modal.y + 12.0, modal.w - 32.0, 24.0), th.text_primary);
                 draw_hline(&target, &brush, modal.x + 12.0, modal.x + modal.w - 12.0, modal.y + 42.0, th.border);
@@ -2172,9 +2587,8 @@ impl Renderer {
 
             // 7.9 Batch Rename Live Preview Modal (2.21)
             if let (Some(modal), Some(bm)) = (layout.batch_rename_modal, state.batch_rename_modal.as_ref()) {
-                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.48));
-                fill_rounded(&target, &brush, modal, 10.0, th.bg_toolbar);
-                stroke_rounded(&target, &brush, modal, 10.0, th.accent, 2.0);
+                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.50));
+                draw_modal_frame(&target, &brush, modal, is_dark, th);
                 draw_text(
                     &target,
                     &brush,
@@ -2257,6 +2671,256 @@ impl Renderer {
                 }
             }
 
+            // 7.95 Quick Folder Jump Modal (`Ctrl+J`, zoxide-style instant jump!)
+            if let Some(modal) = layout.quick_jump_modal {
+                fill_rect(&target, &brush, RectF::new(0.0, 0.0, w as f32, h as f32), ColorRgba::from_hex(0x000000, 0.44));
+                draw_modal_frame(&target, &brush, modal, is_dark, th);
+                let input_r = RectF::new(modal.x + 12.0, modal.y + 12.0, modal.w - 24.0, 32.0);
+                fill_rounded(&target, &brush, input_r, 6.0, th.bg_input);
+                stroke_rounded(&target, &brush, input_r, 6.0, th.border_active, 1.5);
+                let prompt = if state.input_buffer.is_empty() {
+                    "Jump to folder (Ctrl+J) — type folder name (recent + instant index)...".to_string()
+                } else {
+                    format!("📁 {}|", state.input_buffer)
+                };
+                draw_text(
+                    &target,
+                    &brush,
+                    &self.font_ui,
+                    &prompt,
+                    inset(input_r, 10.0, 0.0),
+                    if state.input_buffer.is_empty() { th.text_muted } else { th.text_primary },
+                );
+                if layout.quick_jump_rows.is_empty() {
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_ui,
+                        "No matching folders found",
+                        RectF::new(modal.x + 18.0, modal.y + 52.0, modal.w - 36.0, 26.0),
+                        th.text_muted,
+                    );
+                } else {
+                    for (idx, (row_r, leaf, full_path)) in layout.quick_jump_rows.iter().enumerate() {
+                        let is_cur = idx == state.quick_jump_cursor;
+                        let is_h = state.hover_target == Some(UiTarget::QuickJumpRow(idx));
+                        if is_cur {
+                            fill_rounded(&target, &brush, *row_r, 5.0, th.bg_selected);
+                            fill_rounded(
+                                &target,
+                                &brush,
+                                RectF::new(row_r.x + 2.0, row_r.y + 4.0, 3.0, row_r.h - 8.0),
+                                1.5,
+                                th.accent,
+                            );
+                        } else if is_h {
+                            fill_rounded(&target, &brush, *row_r, 5.0, th.bg_hover);
+                        }
+                        draw_text(
+                            &target,
+                            &brush,
+                            &self.font_bold,
+                            leaf,
+                            RectF::new(row_r.x + 12.0, row_r.y, 175.0, row_r.h),
+                            if is_cur { th.text_primary } else { th.text_folder },
+                        );
+                        draw_text(
+                            &target,
+                            &brush,
+                            &self.font_ui,
+                            full_path,
+                            RectF::new(row_r.x + 194.0, row_r.y, (row_r.w - 204.0).max(40.0), row_r.h),
+                            if is_cur { th.text_primary } else { th.text_muted },
+                        );
+                    }
+                }
+            }
+
+            // 7.98 Hybrid Non-Modal Bottom-Right Floating Progress Card (auto-expands >= 1s)
+            if let (Some(card), Some(prog)) = (layout.progress_card, state.copy_progress.as_ref()) {
+                let is_paused =
+                    prog.paused || state.file_ops.pause_flag.load(std::sync::atomic::Ordering::Relaxed);
+                // Soft drop shadow
+                fill_rounded(
+                    &target,
+                    &brush,
+                    RectF::new(card.x + 2.0, card.y + 4.0, card.w, card.h),
+                    10.0,
+                    ColorRgba::from_hex(0x000000, 0.36),
+                );
+                fill_rounded(&target, &brush, card, 10.0, th.bg_toolbar);
+                stroke_rounded(&target, &brush, card, 10.0, th.border, 1.0);
+                // Subtle accent top strip
+                fill_rounded(
+                    &target,
+                    &brush,
+                    RectF::new(card.x + 10.0, card.y + 1.0, card.w - 20.0, 2.5),
+                    1.2,
+                    if is_paused { th.text_muted } else { th.accent },
+                );
+
+                // Row 1: Title + optional destination + queued badge + minimize button
+                let verb = prog.kind.verb();
+                let pct_opt = if prog.bytes_total > 0 {
+                    Some((prog.bytes_done as f64 / prog.bytes_total as f64 * 100.0).min(100.0))
+                } else {
+                    None
+                };
+                let header = if is_paused {
+                    match pct_opt {
+                        Some(p) => format!("PAUSED · {} ({:.0}%)", verb, p),
+                        None => format!("PAUSED · {}", verb),
+                    }
+                } else if !prog.dest_name.is_empty() {
+                    match pct_opt {
+                        Some(p) => format!("{} → {} ({:.0}%)", verb, prog.dest_name, p),
+                        None => format!("{} → {}", verb, prog.dest_name),
+                    }
+                } else {
+                    match pct_opt {
+                        Some(p) => format!("{} ({:.0}%)", verb, p),
+                        None => verb.to_string(),
+                    }
+                };
+                draw_text(
+                    &target,
+                    &brush,
+                    &self.font_bold,
+                    &header,
+                    RectF::new(card.x + 14.0, card.y + 8.0, card.w - 82.0, 22.0),
+                    th.text_primary,
+                );
+
+                if prog.queued_jobs > 0 {
+                    let q_txt = format!("+{}", prog.queued_jobs);
+                    let qr = RectF::new(card.x + card.w - 66.0, card.y + 10.0, 28.0, 18.0);
+                    fill_rounded(&target, &brush, qr, 9.0, ColorRgba { a: 0.22, ..th.accent });
+                    draw_text(&target, &brush, &self.font_center, &q_txt, qr, th.accent);
+                }
+
+                if let Some(mr) = layout.progress_card_min_btn {
+                    let hov = state.hover_target == Some(UiTarget::ProgressCardToggle);
+                    if hov {
+                        fill_rounded(&target, &brush, mr, 4.0, th.bg_hover);
+                    }
+                    draw_text(&target, &brush, &self.font_center, "▾", mr, th.text_secondary);
+                }
+
+                // Row 2: Current filename
+                let file_lbl = if prog.current_file.is_empty() {
+                    "Working...".to_string()
+                } else {
+                    prog.current_file.clone()
+                };
+                draw_text(
+                    &target,
+                    &brush,
+                    &self.font_ui,
+                    &file_lbl,
+                    RectF::new(card.x + 14.0, card.y + 32.0, card.w - 28.0, 20.0),
+                    th.text_secondary,
+                );
+
+                // Row 3: Sleek rounded progress bar (determinate or animated indeterminate sweep)
+                let bar_r = RectF::new(card.x + 14.0, card.y + 58.0, card.w - 28.0, 7.0);
+                fill_rounded(&target, &brush, bar_r, 3.5, th.bg_input);
+                let fill_col = if is_paused { th.text_muted } else { th.accent };
+                if let Some(pct) = pct_opt {
+                    let fw = (bar_r.w * (pct as f32 / 100.0)).max(6.0).min(bar_r.w);
+                    fill_rounded(
+                        &target,
+                        &brush,
+                        RectF::new(bar_r.x, bar_r.y, fw, bar_r.h),
+                        3.5,
+                        fill_col,
+                    );
+                } else {
+                    // Smooth indeterminate sweep synced to elapsed_ms
+                    let seg_w = (bar_r.w * 0.28).max(36.0);
+                    let phase = ((prog.elapsed_ms % 1400) as f32) / 1400.0;
+                    let sx = bar_r.x + (bar_r.w - seg_w) * phase;
+                    fill_rounded(
+                        &target,
+                        &brush,
+                        RectF::new(sx, bar_r.y, seg_w, bar_r.h),
+                        3.5,
+                        fill_col,
+                    );
+                }
+
+                // Row 4: Stats (bytes / speed / ETA or item count) + Pause / Cancel pill buttons
+                let stats_txt = if prog.bytes_total > 0 {
+                    let eta_str = if !is_paused && prog.speed_mb_s > 0.05 && prog.bytes_total > prog.bytes_done {
+                        let rem_mb = (prog.bytes_total - prog.bytes_done) as f64 / (1024.0 * 1024.0);
+                        let secs = (rem_mb / prog.speed_mb_s).ceil() as u64;
+                        if secs >= 3600 {
+                            format!(" · {:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+                        } else {
+                            format!(" · {:02}:{:02}", secs / 60, secs % 60)
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} / {} · {:.1} MB/s{}",
+                        format_size(prog.bytes_done),
+                        format_size(prog.bytes_total),
+                        prog.speed_mb_s,
+                        eta_str
+                    )
+                } else if prog.bytes_done > 0 {
+                    format!(
+                        "{} ({} items) · {:.1} MB/s",
+                        format_size(prog.bytes_done),
+                        prog.files_done,
+                        prog.speed_mb_s
+                    )
+                } else {
+                    format!("{} / {} items", prog.files_done, prog.files_total)
+                };
+                draw_text(
+                    &target,
+                    &brush,
+                    &self.font_ui,
+                    &stats_txt,
+                    RectF::new(card.x + 14.0, card.y + card.h - 32.0, card.w - 166.0, 24.0),
+                    th.text_muted,
+                );
+
+                if let Some(pr) = layout.progress_card_pause_btn {
+                    let hov = state.hover_target == Some(UiTarget::StatusPauseOp);
+                    fill_rounded(&target, &brush, pr, 5.0, if hov { th.bg_hover } else { th.bg_surface });
+                    stroke_rounded(&target, &brush, pr, 5.0, if hov { th.accent } else { th.border }, 1.0);
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_center,
+                        if is_paused { "Resume" } else { "Pause" },
+                        pr,
+                        th.text_primary,
+                    );
+                }
+                if let Some(cr) = layout.progress_card_cancel_btn {
+                    let hov = state.hover_target == Some(UiTarget::StatusCancelOp);
+                    fill_rounded(
+                        &target,
+                        &brush,
+                        cr,
+                        5.0,
+                        if hov { ColorRgba { a: 0.30, ..th.danger } } else { th.bg_surface },
+                    );
+                    stroke_rounded(&target, &brush, cr, 5.0, if hov { th.danger } else { th.border }, 1.0);
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_center,
+                        "Cancel",
+                        cr,
+                        if hov { th.danger } else { th.text_secondary },
+                    );
+                }
+            }
+
             // 8. Status Bar
             fill_rect(&target, &brush, layout.status_bar, th.bg_toolbar);
             draw_hline(&target, &brush, 0.0, w as f32, layout.status_bar.y, th.border);
@@ -2293,20 +2957,87 @@ impl Renderer {
             );
 
             if let Some(ref prog) = state.copy_progress {
-                let pct = if prog.bytes_total > 0 {
-                    (prog.bytes_done as f64 / prog.bytes_total as f64 * 100.0).min(100.0)
+                let verb = prog.kind.verb();
+                let is_paused = prog.paused || state.file_ops.pause_flag.load(std::sync::atomic::Ordering::Relaxed);
+                let txt = if prog.bytes_total > 0 {
+                    let pct = (prog.bytes_done as f64 / prog.bytes_total as f64 * 100.0).min(100.0);
+                    if is_paused {
+                        format!("PAUSED · {} {:.0}% {}", verb, pct, prog.current_file)
+                    } else {
+                        format!("{} {:.0}% ({:.1} MB/s) {}", verb, pct, prog.speed_mb_s, prog.current_file)
+                    }
+                } else if prog.bytes_done > 0 {
+                    if is_paused {
+                        format!("PAUSED · {} {} {}", verb, format_size(prog.bytes_done), prog.current_file)
+                    } else {
+                        format!("{} {} ({:.1} MB/s) {}", verb, format_size(prog.bytes_done), prog.speed_mb_s, prog.current_file)
+                    }
                 } else {
-                    0.0
+                    format!("{} ({}/{}) {}", verb, prog.files_done, prog.files_total, prog.current_file)
                 };
-                let txt = format!("{:.0}% ({:.1} MB/s) {}", pct, prog.speed_mb_s, prog.current_file);
+                let text_x = w as f32 * 0.56;
+                let text_w = (w as f32 - 88.0 - text_x).max(80.0);
+                // Subtle inline progress bar fill when total bytes are known
+                if prog.bytes_total > 0 {
+                    let frac = (prog.bytes_done as f32 / prog.bytes_total as f32).clamp(0.0, 1.0);
+                    fill_rect(
+                        &target,
+                        &brush,
+                        RectF::new(text_x, layout.status_bar.y + STATUS_H - 3.0, text_w * frac, 2.5),
+                        if is_paused { th.text_muted } else { th.accent },
+                    );
+                }
                 draw_text(
                     &target,
                     &brush,
                     &self.font_right,
                     &txt,
-                    RectF::new(w as f32 * 0.68, layout.status_bar.y, w as f32 * 0.32 - 12.0, STATUS_H),
-                    th.accent,
+                    RectF::new(text_x, layout.status_bar.y, text_w, STATUS_H),
+                    if is_paused { th.text_muted } else { th.accent },
                 );
+                if let Some(tr) = layout.status_toggle_btn {
+                    let hov = state.hover_target == Some(UiTarget::ProgressCardToggle);
+                    if hov {
+                        fill_rounded(&target, &brush, tr, 4.0, th.bg_hover);
+                    }
+                    let expanded = state.should_show_progress_card();
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_center,
+                        if expanded { "▾" } else { "▴" },
+                        tr,
+                        th.text_secondary,
+                    );
+                }
+                if let Some(pr) = layout.status_pause_btn {
+                    let hov = state.hover_target == Some(UiTarget::StatusPauseOp);
+                    if hov {
+                        fill_rounded(&target, &brush, pr, 4.0, th.bg_hover);
+                    }
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_center,
+                        if is_paused { "▶" } else { "⏸" },
+                        pr,
+                        th.text_primary,
+                    );
+                }
+                if let Some(cr) = layout.status_cancel_btn {
+                    let hov = state.hover_target == Some(UiTarget::StatusCancelOp);
+                    if hov {
+                        fill_rounded(&target, &brush, cr, 4.0, ColorRgba { a: 0.28, ..th.danger });
+                    }
+                    draw_text(
+                        &target,
+                        &brush,
+                        &self.font_center,
+                        "✕",
+                        cr,
+                        if hov { th.danger } else { th.text_secondary },
+                    );
+                }
             } else if let Some(ref toast) = state.status_toast {
                 draw_text(
                     &target,
@@ -2464,6 +3195,106 @@ unsafe fn draw_rich_blocks(
             }
         }
         rt.PopAxisAlignedClip();
+    }
+}
+
+fn pick_system_font(factory: &IDWriteFactory, primary: PCWSTR, fallback: PCWSTR) -> PCWSTR {
+    unsafe {
+        let mut coll = None;
+        if factory.GetSystemFontCollection(&mut coll, false).is_ok() {
+            if let Some(c) = coll {
+                let mut idx = 0u32;
+                let mut exists = windows::Win32::Foundation::BOOL(0);
+                if c.FindFamilyName(primary, &mut idx, &mut exists).is_ok() && exists.as_bool() {
+                    return primary;
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn toolbar_icon_glyph(id: &str, is_dark: bool) -> &'static str {
+    match id {
+        "back" => "\u{E72B}",
+        "fwd" => "\u{E72A}",
+        "up" => "\u{E74A}",
+        "refresh" => "\u{E72C}",
+        "newdir" => "\u{E8F4}",
+        "rename" => "\u{E8AC}",
+        "dual" => "\u{E8A9}",
+        "compare" => "\u{E895}",
+        "view" => "\u{E8FD}",
+        "tree" => "\u{E8A0}",
+        "preview" => "\u{E89F}",
+        "jump" => "\u{E945}",
+        "find" => "\u{E721}",
+        "hidden" => "\u{E7B3}",
+        "cmd" => "\u{E756}",
+        "theme" => if is_dark { "\u{E706}" } else { "\u{E708}" },
+        "cfg" => "\u{E713}",
+        _ => "\u{E734}",
+    }
+}
+
+fn sidebar_icon_glyph(
+    kind: &str,
+    is_selected: bool,
+    is_dark: bool,
+    th: &crate::config::Theme,
+) -> (&'static str, ColorRgba) {
+    match kind {
+        "computer" => ("\u{E7F4}", th.accent),
+        "fav" => (
+            "\u{E734}",
+            if is_dark { ColorRgba::from_hex(0x60A5FA, 1.0) } else { ColorRgba::from_hex(0x2563EB, 1.0) },
+        ),
+        "drive" => ("\u{EDA2}", if is_selected { th.accent } else { th.text_secondary }),
+        "folder" => ("\u{E8B7}", th.text_folder),
+        "net" => (
+            "\u{E839}",
+            if is_dark { ColorRgba::from_hex(0xA78BFA, 1.0) } else { ColorRgba::from_hex(0x7C3AED, 1.0) },
+        ),
+        "recent" => (
+            "\u{E81C}",
+            if is_dark { ColorRgba::from_hex(0x34D399, 1.0) } else { ColorRgba::from_hex(0x059669, 1.0) },
+        ),
+        "paper_open" => ("\u{E840}", th.accent),
+        "paper_item" => ("\u{E8A5}", th.text_secondary),
+        _ => ("\u{E8B7}", th.text_secondary),
+    }
+}
+
+unsafe fn draw_modal_frame(
+    rt: &ID2D1HwndRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    modal: RectF,
+    is_dark: bool,
+    th: &crate::config::Theme,
+) {
+    unsafe {
+        // Layered soft Raycast / Fluent 2 drop shadow
+        fill_rounded(
+            rt,
+            br,
+            RectF::new(modal.x - 4.0, modal.y + 8.0, modal.w + 8.0, modal.h + 8.0),
+            16.0,
+            ColorRgba::from_hex(0x000000, if is_dark { 0.34 } else { 0.14 }),
+        );
+        fill_rounded(
+            rt,
+            br,
+            RectF::new(modal.x - 1.0, modal.y + 3.0, modal.w + 2.0, modal.h + 3.0),
+            13.0,
+            ColorRgba::from_hex(0x000000, if is_dark { 0.28 } else { 0.10 }),
+        );
+        fill_rounded(rt, br, modal, 12.0, th.bg_toolbar);
+        let hairline = if is_dark {
+            ColorRgba::from_hex(0xFFFFFF, 0.11)
+        } else {
+            ColorRgba::from_hex(0x0F172A, 0.12)
+        };
+        stroke_rounded(rt, br, modal, 12.0, hairline, 1.0);
     }
 }
 

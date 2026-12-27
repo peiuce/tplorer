@@ -3,10 +3,13 @@ pub mod context_menu;
 pub mod drag_out;
 pub mod icons;
 
-pub use clipboard::{copy_files_to_os_clipboard, extract_hdrop_paths, read_files_from_os_clipboard};
+pub use clipboard::{
+    copy_files_to_os_clipboard, extract_hdrop_paths, paste_clipboard_image_or_text_to_dir,
+    read_files_from_os_clipboard,
+};
 pub use context_menu::{show_folder_background_context_menu, show_shell_context_menu};
 pub use drag_out::start_ole_drag_drop;
-pub use icons::IconCache;
+pub use icons::{IconCache, WM_PREVIEW_READY};
 
 use crate::fs::scanner::to_wide_null;
 use std::path::Path;
