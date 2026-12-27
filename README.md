@@ -22,6 +22,7 @@ Single ~2.7 MB portable native executable with zero Electron/WebView2 overhead, 
 
 ### File Management & Navigation
 - **My Computer Overview**: Fixed top sidebar view showing all local & network drives with Type, Total/Used/Free Space, inline usage bar, Full %, Cluster Size, Volume Serial, and File System.
+- **Per-Folder View & Sort Memory**: Custom sort/view overrides stay scoped to each folder (e.g., `Modified` in `Downloads` mixes folders and files purely by timestamp) and automatically reset to `Name` ascending on other folders.
 - **Dual Pane & Multi-Tab**: Vertical/Horizontal dual-pane split, **Dual-Pane Folder Compare (`F8`)**, tab right-click menu (`Duplicate` / `Lock` / `Close Others`), `×` close button, `Ctrl+Tab` cycling, `Ctrl+Shift+T` reopen closed tab, and `Alt+Arrows` / mouse side buttons.
 - **`zoxide`-Style Quick Folder Jump (`Ctrl+J`)**: Fuzzy jump across favorites, recent folders, and the built-in instant index.
 - **Expandable Hierarchical Folder Tree**: `My Computer`, Local Drives (`▸`/`▾`), Network (mapped + custom UNC), Quick Access, Recent folders, and Paper Folder virtual collections.
